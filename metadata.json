@@ -1,0 +1,6 @@
+{
+  "name": "Folio — Local Photo & Video Library",
+  "description": "Lightweight, fully offline cross-platform desktop library for indexing, tagging, mapping, recognizing faces, and viewing 50,000+ local photos and videos in place.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
