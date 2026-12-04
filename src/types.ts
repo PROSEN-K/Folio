@@ -5,6 +5,7 @@ export interface WatchedRoot {
   id: number;
   path: string;
   label: string;
+  is_offline: boolean;
   created_at: string;
   last_scanned_at: string | null;
   media_count: number;
@@ -16,6 +17,7 @@ export interface FolderNode {
   rel_path: string;
   name: string;
   parent_id: number | null;
+  is_offline: boolean;
   media_count: number;
   children?: FolderNode[];
 }
@@ -66,6 +68,7 @@ export interface MediaItem {
   folder_path: string;
   root_label: string;
   rel_path: string;
+  source_file: string;
   filename: string;
   format: MediaFormat;
   media_type: MediaType;
@@ -86,6 +89,7 @@ export interface MediaItem {
   lon: number | null;
   location_name: string | null;
   rating: number;
+  is_offline: boolean;
   thumb_url: string;
   media_url: string;
   tags: { id: number; name: string; full_path: string }[];
@@ -108,11 +112,30 @@ export interface MediaFilter {
 
 export interface RescanResult {
   added: number;
+  updated: number;
   moved: number;
+  offline: number;
   deleted: number;
   unchanged: number;
+  importedTags: number;
+  importedRatings: number;
+  importedFaces: number;
   durationMs: number;
   scannedAt: string;
+}
+
+export interface ScanProgress {
+  rootId: number;
+  rootLabel: string;
+  phase: string;
+  scanned: number;
+  total: number;
+  added: number;
+  moved: number;
+  unchanged: number;
+  offline: number;
+  currentFile: string;
+  done: boolean;
 }
 
 export interface GeoCluster {
@@ -131,12 +154,12 @@ export interface LibraryStats {
   videosCount: number;
   hasGpsCount: number;
   noGpsCount: number;
+  offlineCount: number;
   pendingFacesCount: number;
   peopleCount: number;
   tagsCount: number;
   cachedTilesCount: number;
   dbSizeKb: number;
-  benchmarkMode: boolean;
 }
 
 export type ActiveScreen = 'library' | 'map' | 'people' | 'faces';

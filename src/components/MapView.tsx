@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
 import { Check, Copy, Crosshair, MapPin, Play, X } from 'lucide-react';
-import { assignMediaGps } from '../api';
+import { assignMediaGps, getTileUrlTemplate } from '../api';
 import { clusterGeoPoints } from '../lib/geoCluster';
 import type { GeoCluster, MediaItem } from '../types';
 
@@ -68,7 +68,7 @@ export const MapView: React.FC<MapViewProps> = ({
   const pickingModeRef = useRef(pickingMode);
   pickingModeRef.current = pickingMode;
 
-  // Initialize Leaflet OSM Map with local offline tile cache
+  // Initialize Leaflet map with local offline cached tile protocol
   useEffect(() => {
     const el = mapElRef.current;
     if (!el || mapRef.current) return;
@@ -81,9 +81,9 @@ export const MapView: React.FC<MapViewProps> = ({
       zoomControl: true,
     });
 
-    L.tileLayer('/api/tiles/{z}/{x}/{y}.png', {
+    L.tileLayer(getTileUrlTemplate(), {
       maxZoom: 18,
-      attribution: 'OpenStreetMap · Local offline tile cache',
+      attribution: 'Local offline tile cache',
     }).addTo(map);
 
     const group = L.layerGroup().addTo(map);

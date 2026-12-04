@@ -12,7 +12,7 @@ import {
   Star,
   X,
 } from 'lucide-react';
-import { fetchMediaById } from '../api';
+import { fetchMediaById, getTileUrlTemplate } from '../api';
 import { formatDisplayDate, formatDuration, formatFileSize } from '../lib/slideshow';
 import type { MediaItem, TagNode } from '../types';
 
@@ -51,7 +51,7 @@ const MiniMap: React.FC<{ lat: number; lon: number; label: string | null }> = ({
       dragging: false,
       scrollWheelZoom: false,
     });
-    L.tileLayer('/api/tiles/{z}/{x}/{y}.png', { maxZoom: 18 }).addTo(map);
+    L.tileLayer(getTileUrlTemplate(), { maxZoom: 18 }).addTo(map);
     L.circleMarker([lat, lon], {
       radius: 7,
       color: '#111214',
@@ -221,7 +221,20 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
             </button>
           )}
 
-          {item.media_type === 'video' ? (
+          {item.is_offline ? (
+            <div className="flex flex-col items-center gap-3">
+              <img
+                key={item.id}
+                src={item.thumb_url}
+                alt={item.filename}
+                referrerPolicy="no-referrer"
+                className="max-h-[calc(100vh-140px)] max-w-full select-none rounded object-contain opacity-90"
+              />
+              <p className="rounded bg-[#1A1D24] px-3 py-1 text-[12px] text-[#E5A93B]">
+                Drive offline — showing cached preview (metadata, tags, and ratings stay editable)
+              </p>
+            </div>
+          ) : item.media_type === 'video' ? (
             <video
               key={item.id}
               src={item.media_url}
@@ -372,9 +385,9 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
                   </dd>
                 </div>
                 <div className="flex justify-between gap-2">
-                  <dt className="text-[#7E8594]">SHA-256</dt>
+                  <dt className="text-[#7E8594]">xxHash3</dt>
                   <dd className="font-mono text-[11px] text-[#6E7584]">
-                    {item.content_hash.slice(0, 12)}
+                    {item.content_hash.slice(0, 16)}
                   </dd>
                 </div>
               </dl>

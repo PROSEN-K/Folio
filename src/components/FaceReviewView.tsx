@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { Check, RefreshCw, UserPlus, X } from 'lucide-react';
-import { fetchFaceReviewQueue, runLocalFaceScan, submitFaceDecision } from '../api';
+import { Check, UserPlus, X } from 'lucide-react';
+import { fetchFaceReviewQueue, submitFaceDecision } from '../api';
 import { FaceAvatar } from './PeopleView';
 import type { FaceRegion, PersonItem } from '../types';
 
@@ -13,8 +13,6 @@ export const FaceReviewView: React.FC<FaceReviewViewProps> = ({ people, onUpdate
   const [threshold, setThreshold] = useState(0.62);
   const [queue, setQueue] = useState<FaceRegion[]>([]);
   const [loading, setLoading] = useState(true);
-  const [scanning, setScanning] = useState(false);
-  const [scanSummary, setScanSummary] = useState<string | null>(null);
   const [customPersonMap, setCustomPersonMap] = useState<Record<number, string>>({});
   const [newNameMap, setNewNameMap] = useState<Record<number, string>>({});
   const [busyId, setBusyId] = useState<number | null>(null);
@@ -70,22 +68,6 @@ export const FaceReviewView: React.FC<FaceReviewViewProps> = ({ people, onUpdate
     }
   };
 
-  const handleRescanFaces = async () => {
-    setScanning(true);
-    setScanSummary(null);
-    try {
-      const res = await runLocalFaceScan(threshold);
-      setScanSummary(
-        `Scanned ${res.scanned} untagged faces locally · ${res.matched} matched above ${Math.round(
-          threshold * 100
-        )}%`
-      );
-      await Promise.all([loadQueue(), onUpdated()]);
-    } finally {
-      setScanning(false);
-    }
-  };
-
   return (
     <div className="flex flex-1 flex-col overflow-y-auto bg-[#111214] px-8 py-6">
       <div className="mx-auto w-full max-w-5xl">
@@ -93,7 +75,7 @@ export const FaceReviewView: React.FC<FaceReviewViewProps> = ({ people, onUpdate
           <div>
             <h1 className="text-[22px] font-semibold tracking-tight text-white">Face Review</h1>
             <p className="mt-1 text-[13px] text-[#8B93A3]">
-              Local offline embedding matches above confidence threshold · Confirm, reassign, or reject
+              Review unassigned XMP-MWG and Microsoft Photo face regions imported by ExifTool
             </p>
           </div>
 
@@ -114,24 +96,8 @@ export const FaceReviewView: React.FC<FaceReviewViewProps> = ({ people, onUpdate
                 {Math.round(threshold * 100)}%
               </span>
             </label>
-
-            <button
-              type="button"
-              onClick={handleRescanFaces}
-              disabled={scanning}
-              className="flex h-8 items-center gap-1.5 rounded-md border border-[#2A2F3A] bg-[#1A1D23] px-3 text-[12px] font-medium text-white hover:bg-[#252A34] disabled:opacity-50 whitespace-nowrap"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${scanning ? 'animate-spin' : ''}`} />
-              Run Local Scan
-            </button>
           </div>
         </div>
-
-        {scanSummary && (
-          <div className="mb-5 rounded-md border border-[#2A2F3A] bg-[#181B22] px-4 py-2.5 text-[12px] text-[#E5A93B]">
-            {scanSummary}
-          </div>
-        )}
 
         {loading && queue.length === 0 ? (
           <div className="space-y-3">
@@ -141,17 +107,10 @@ export const FaceReviewView: React.FC<FaceReviewViewProps> = ({ people, onUpdate
           </div>
         ) : queue.length === 0 ? (
           <div className="rounded-lg border border-[#242830] bg-[#16181C] p-12 text-center">
-            <p className="text-[15px] font-medium text-white">All detected faces reviewed</p>
-            <p className="mt-1.5 text-[13px] text-[#8B93A3]">
-              No pending face suggestions above {Math.round(threshold * 100)}% confidence. Run a local scan or lower the threshold to inspect more regions.
+            <p className="text-[15px] font-medium text-white">No unassigned face regions in queue</p>
+            <p className="mx-auto mt-2 max-w-lg text-[13px] text-[#8B93A3]">
+              Named MWG-RS and Microsoft Photo regions imported by ExifTool appear automatically under People. Unnamed face boxes appear here for confirmation. Automatic ONNX face detection on untagged photos is not bundled yet.
             </p>
-            <button
-              type="button"
-              onClick={handleRescanFaces}
-              className="mt-4 rounded-md bg-[#252932] px-4 py-2 text-[12px] font-medium text-white hover:bg-[#313744]"
-            >
-              Re-scan Unassigned Faces
-            </button>
           </div>
         ) : (
           <div className="space-y-4">
@@ -202,13 +161,13 @@ export const FaceReviewView: React.FC<FaceReviewViewProps> = ({ people, onUpdate
                         <span className="font-semibold text-white">
                           {face.suggested_person_name
                             ? `Suggested: ${face.suggested_person_name}`
-                            : 'Unassigned face'}
+                            : 'Unassigned face region'}
                         </span>
                         {face.confidence > 0 && (
                           <>
                             <span aria-hidden="true" className="text-[#4B5262]">·</span>
                             <span className="font-mono text-[12px] tabular-nums text-[#E5A93B]">
-                              {Math.round(face.confidence * 100)}% cosine match
+                              {Math.round(face.confidence * 100)}% match
                             </span>
                           </>
                         )}

@@ -2,11 +2,15 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Play } from 'lucide-react';
 import {
   addTagToMedia,
+  addWatchedRoot,
   assignMediaGps,
   fetchBootstrap,
   fetchMedia,
+  isTauriRuntime,
+  pickNativeFolder,
   removeTagFromMedia,
   setMediaRating,
+  subscribeScanEvents,
   triggerRescan,
   type BootstrapResponse,
 } from './api';
@@ -22,7 +26,16 @@ import { Sidebar } from './components/Sidebar';
 import { SlideshowOverlay } from './components/SlideshowOverlay';
 import { TagManagerModal } from './components/TagManagerModal';
 import { VirtualMediaGrid } from './components/VirtualMediaGrid';
-import type { ActiveScreen, FolderNode, MediaFilter, MediaItem, PersonItem, RescanResult, TagNode } from './types';
+import type {
+  ActiveScreen,
+  FolderNode,
+  MediaFilter,
+  MediaItem,
+  PersonItem,
+  RescanResult,
+  ScanProgress,
+  TagNode,
+} from './types';
 
 const DEFAULT_FILTER: MediaFilter = {
   q: '',
@@ -88,8 +101,9 @@ export default function App() {
   const [gpsAssignIds, setGpsAssignIds] = useState<number[] | null>(null);
   const [copiedGpsSource, setCopiedGpsSource] = useState<MediaItem | null>(null);
 
-  // Rescan status banner
+  // Background scan & progress state
   const [rescanning, setRescanning] = useState(false);
+  const [scanProgress, setScanProgress] = useState<ScanProgress | null>(null);
   const [lastRescan, setLastRescan] = useState<RescanResult | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
@@ -97,7 +111,7 @@ export default function App() {
     setToast(msg);
     window.setTimeout(() => {
       setToast((prev) => (prev === msg ? null : prev));
-    }, 3200);
+    }, 3600);
   }, []);
 
   const loadBootstrap = useCallback(async () => {
@@ -146,6 +160,28 @@ export default function App() {
     ]);
   }, [loadBootstrap, loadMedia, loadMapMedia, filter, screen]);
 
+  // Listen to Rust background scanner progress & completion events
+  useEffect(() => {
+    let cleanup: (() => void) | undefined;
+    subscribeScanEvents(
+      (progress) => {
+        setRescanning(!progress.done);
+        setScanProgress(progress.done ? null : progress);
+      },
+      (summary) => {
+        setRescanning(false);
+        setScanProgress(null);
+        setLastRescan(summary);
+        refreshAll();
+      }
+    ).then((fn) => {
+      cleanup = fn;
+    });
+    return () => {
+      cleanup?.();
+    };
+  }, [refreshAll]);
+
   const allTagsFlat = useMemo(() => flattenTags(bootstrap?.tags ?? []), [bootstrap?.tags]);
 
   const activeContextLabel = useMemo(() => {
@@ -184,17 +220,41 @@ export default function App() {
     [media]
   );
 
-  const handleRescan = async () => {
+  const handleRescan = async (rootId?: number) => {
+    if (!isTauriRuntime()) {
+      setShowLibraryModal(true);
+      return;
+    }
     setRescanning(true);
     try {
-      const res = await triggerRescan();
+      const res = await triggerRescan(rootId);
       setLastRescan(res);
       showToast(
-        `Rescan finished in ${res.durationMs}ms · +${res.added} added, ${res.moved} moved, ${res.unchanged} unchanged`
+        `Scan finished in ${(res.durationMs / 1000).toFixed(2)}s · +${res.added} added, ${res.moved} moved, ${res.offline} offline, ${res.unchanged} unchanged`
       );
       await refreshAll();
+    } catch (err: any) {
+      showToast(err?.message || 'Scan failed');
     } finally {
       setRescanning(false);
+      setScanProgress(null);
+    }
+  };
+
+  const handlePickAndAddFolder = async () => {
+    if (!isTauriRuntime()) {
+      setShowLibraryModal(true);
+      return;
+    }
+    try {
+      const selectedPath = await pickNativeFolder();
+      if (!selectedPath) return;
+      const root = await addWatchedRoot(selectedPath);
+      await loadBootstrap();
+      showToast(`Added "${root.label}" — starting background scan...`);
+      await handleRescan(root.id);
+    } catch (err: any) {
+      showToast(err?.message || 'Could not add folder');
     }
   };
 
@@ -323,6 +383,47 @@ export default function App() {
         </div>
       </header>
 
+      {/* Background Scanner Progress Bar */}
+      {scanProgress && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="shrink-0 border-b border-[#242830] bg-[#16191F] px-5 py-2"
+        >
+          <div className="flex items-center justify-between gap-4 text-[12px]">
+            <span className="truncate text-[#E5E7EB]">
+              Scanning <strong className="font-semibold text-white">{scanProgress.rootLabel}</strong>
+              {' · '}
+              <span className="text-[#8B93A3]">{scanProgress.phase}</span>
+              {scanProgress.currentFile ? (
+                <span className="ml-2 font-mono text-[11px] text-[#7E8594]">
+                  {scanProgress.currentFile}
+                </span>
+              ) : null}
+            </span>
+            <span className="shrink-0 font-mono text-[11px] tabular-nums text-[#E5A93B]">
+              {scanProgress.total > 0
+                ? `${scanProgress.scanned.toLocaleString()} / ${scanProgress.total.toLocaleString()} (${Math.min(
+                    100,
+                    Math.round((scanProgress.scanned / scanProgress.total) * 100)
+                  )}%)`
+                : 'Discovering...'}
+            </span>
+          </div>
+          <div className="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-[#242830]">
+            <div
+              className="h-full bg-[#E5A93B] transition-[width] duration-150"
+              style={{
+                width:
+                  scanProgress.total > 0
+                    ? `${Math.min(100, Math.round((scanProgress.scanned / scanProgress.total) * 100))}%`
+                    : '25%',
+              }}
+            />
+          </div>
+        </div>
+      )}
+
       {/* Main Workspace */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {screen === 'library' && (
@@ -344,7 +445,7 @@ export default function App() {
               setSelectedIds(new Set());
               setFilter((prev) => ({ ...prev, ...patch }));
             }}
-            onRescan={handleRescan}
+            onRescan={() => handleRescan()}
             onOpenTagManager={() => setShowTagManager(true)}
             onOpenLibraryModal={() => setShowLibraryModal(true)}
           />
@@ -389,6 +490,7 @@ export default function App() {
 
               <VirtualMediaGrid
                 items={media}
+                totalLibraryCount={bootstrap?.stats.totalMedia ?? 0}
                 thumbSize={thumbSize}
                 selectedIds={selectedIds}
                 loading={loadingMedia}
@@ -398,6 +500,7 @@ export default function App() {
                   setSelectedIds(new Set());
                   setFilter(DEFAULT_FILTER);
                 }}
+                onAddFolder={handlePickAndAddFolder}
               />
             </>
           )}
@@ -512,7 +615,7 @@ export default function App() {
         />
       )}
 
-      {/* Library Watched Folders, 50k Benchmark & Schema Modal */}
+      {/* Library Watched Folders & SQLite Schema Modal */}
       {showLibraryModal && (
         <LibrarySchemaModal
           roots={bootstrap?.roots ?? []}
@@ -520,7 +623,9 @@ export default function App() {
           schemaSql={bootstrap?.schemaSql ?? ''}
           recentScans={bootstrap?.recentScans ?? []}
           lastRescan={lastRescan}
-          onRescan={handleRescan}
+          exiftoolAvailable={bootstrap?.exiftoolAvailable ?? false}
+          exiftoolPath={bootstrap?.exiftoolPath ?? null}
+          onRescan={() => handleRescan()}
           onRefresh={refreshAll}
           onClose={() => setShowLibraryModal(false)}
         />

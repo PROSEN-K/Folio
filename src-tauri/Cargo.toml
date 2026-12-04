@@ -1,0 +1,33 @@
+[workspace]
+members = [".", "crates/folio-core"]
+resolver = "2"
+
+[package]
+name = "folio-desktop"
+version = "0.1.0"
+description = "Folio — Local offline photo and video library (Tauri v2 + Rust + SQLite)"
+authors = ["Folio Contributors"]
+edition = "2021"
+
+[lib]
+name = "folio_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+folio-core = { path = "crates/folio-core" }
+tauri = { version = "2", features = ["protocol-asset"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-shell = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+urlencoding = "2"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

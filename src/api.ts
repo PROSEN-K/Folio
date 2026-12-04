@@ -1,3 +1,6 @@
+import { invoke } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { open as openNativeDialog } from '@tauri-apps/plugin-dialog';
 import type {
   FaceRegion,
   FolderNode,
@@ -6,6 +9,7 @@ import type {
   MediaItem,
   PersonItem,
   RescanResult,
+  ScanProgress,
   TagNode,
   WatchedRoot,
 } from './types';
@@ -27,166 +31,275 @@ export interface BootstrapResponse {
   }[];
   schemaSql: string;
   stats: LibraryStats;
+  exiftoolAvailable: boolean;
+  exiftoolPath: string | null;
 }
 
-async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
-    ...init,
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({ error: res.statusText }));
-    throw new Error(err.error || `Request failed (${res.status})`);
+export function isTauriRuntime(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+function isWindowsWebView(): boolean {
+  return typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent);
+}
+
+/**
+ * Normalize custom `folio://localhost/...` URLs for Windows WebView2
+ * (which maps custom URI schemes to `http://<scheme>.localhost/...`).
+ */
+export function resolveFolioUrl(url: string): string {
+  if (!url) return url;
+  if (isWindowsWebView() && url.startsWith('folio://localhost/')) {
+    return url.replace('folio://localhost/', 'http://folio.localhost/');
   }
-  return res.json() as Promise<T>;
+  return url;
 }
 
-export function fetchBootstrap(): Promise<BootstrapResponse> {
-  return jsonFetch<BootstrapResponse>('/api/bootstrap');
+/**
+ * Tile URL template for Leaflet. In Tauri desktop runtime, routes through the local
+ * disk-cached Rust protocol (`folio://localhost/tile/{z}/{x}/{y}`). Outside Tauri
+ * (browser preview), returns an inline SVG dark cartographic grid tile so no external
+ * network requests fail.
+ */
+export function getTileUrlTemplate(): string {
+  if (isTauriRuntime()) {
+    return isWindowsWebView()
+      ? 'http://folio.localhost/tile/{z}/{x}/{y}.svg'
+      : 'folio://localhost/tile/{z}/{x}/{y}.svg';
+  }
+  const blankDarkTile =
+    'data:image/svg+xml,' +
+    encodeURIComponent(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256"><rect width="256" height="256" fill="#13171F"/><path d="M0 0H256M0 0V256" stroke="#1F2531" stroke-width="0.6"/></svg>'
+    );
+  return blankDarkTile;
 }
 
-export function fetchMedia(
+function normalizeMediaItem(item: MediaItem): MediaItem {
+  return {
+    ...item,
+    thumb_url: resolveFolioUrl(item.thumb_url),
+    media_url: resolveFolioUrl(item.media_url),
+    faces: (item.faces ?? []).map((f) => ({
+      ...f,
+      media_thumb_url: f.media_thumb_url ? resolveFolioUrl(f.media_thumb_url) : f.media_thumb_url,
+      media_url: f.media_url ? resolveFolioUrl(f.media_url) : f.media_url,
+    })),
+  };
+}
+
+function normalizePerson(p: PersonItem): PersonItem {
+  return {
+    ...p,
+    cover_thumb_url: p.cover_thumb_url ? resolveFolioUrl(p.cover_thumb_url) : null,
+  };
+}
+
+const EMPTY_BOOTSTRAP: BootstrapResponse = {
+  roots: [],
+  folders: [],
+  tags: [],
+  people: [],
+  recentScans: [],
+  schemaSql:
+    '-- Run Folio via `npm run tauri:dev` or the built desktop app to connect to local SQLite (WAL mode).',
+  stats: {
+    totalMedia: 0,
+    photosCount: 0,
+    videosCount: 0,
+    hasGpsCount: 0,
+    noGpsCount: 0,
+    offlineCount: 0,
+    pendingFacesCount: 0,
+    peopleCount: 0,
+    tagsCount: 0,
+    cachedTilesCount: 0,
+    dbSizeKb: 0,
+  },
+  exiftoolAvailable: false,
+  exiftoolPath: null,
+};
+
+function requireTauri(): void {
+  if (!isTauriRuntime()) {
+    throw new Error(
+      'Desktop filesystem access requires the Tauri app. Launch with `npm run tauri:dev` or build the installer.'
+    );
+  }
+}
+
+export async function pickNativeFolder(): Promise<string | null> {
+  requireTauri();
+  const selected = await openNativeDialog({
+    directory: true,
+    multiple: false,
+    title: 'Select Folder to Index (Read-Only)',
+  });
+  if (typeof selected === 'string' && selected.trim().length > 0) {
+    return selected;
+  }
+  return null;
+}
+
+export async function subscribeScanEvents(
+  onProgress: (p: ScanProgress) => void,
+  onComplete: (res: RescanResult) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  const unlistenProgress: UnlistenFn = await listen<ScanProgress>('scan-progress', (ev) => {
+    onProgress(ev.payload);
+  });
+  const unlistenComplete: UnlistenFn = await listen<RescanResult>('scan-complete', (ev) => {
+    onComplete(ev.payload);
+  });
+  return () => {
+    unlistenProgress();
+    unlistenComplete();
+  };
+}
+
+export async function fetchBootstrap(): Promise<BootstrapResponse> {
+  if (!isTauriRuntime()) {
+    return EMPTY_BOOTSTRAP;
+  }
+  const data = await invoke<BootstrapResponse>('get_bootstrap');
+  return {
+    ...data,
+    people: data.people.map(normalizePerson),
+  };
+}
+
+export async function fetchMedia(
   filter: MediaFilter,
   lite = false
 ): Promise<{ items: MediaItem[]; total: number; queryMs: number }> {
-  const params = new URLSearchParams();
-  if (filter.q.trim()) params.set('q', filter.q.trim());
-  if (filter.folderId !== null) params.set('folderId', String(filter.folderId));
-  if (filter.tagId !== null) params.set('tagId', String(filter.tagId));
-  if (filter.personId !== null) params.set('personId', String(filter.personId));
-  if (filter.minRating > 0) params.set('minRating', String(filter.minRating));
-  if (filter.mediaType !== 'all') params.set('mediaType', filter.mediaType);
-  if (filter.format !== 'all') params.set('format', filter.format);
-  if (filter.gps !== 'all') params.set('gps', filter.gps);
-  if (filter.dateFrom) params.set('dateFrom', filter.dateFrom);
-  if (filter.dateTo) params.set('dateTo', filter.dateTo);
-  if (filter.sortBy) params.set('sortBy', filter.sortBy);
-  if (lite) params.set('lite', '1');
-  return jsonFetch<{ items: MediaItem[]; total: number; queryMs: number }>(
-    `/api/media?${params.toString()}`
-  );
+  if (!isTauriRuntime()) {
+    return { items: [], total: 0, queryMs: 0 };
+  }
+  const res = await invoke<{ items: MediaItem[]; total: number; queryMs: number }>('query_media', {
+    filter,
+    lite,
+  });
+  return {
+    ...res,
+    items: res.items.map(normalizeMediaItem),
+  };
 }
 
-export function fetchMediaById(id: number): Promise<MediaItem> {
-  return jsonFetch<MediaItem>(`/api/media/${id}`);
+export async function fetchMediaById(id: number): Promise<MediaItem> {
+  requireTauri();
+  const item = await invoke<MediaItem | null>('get_media_by_id', { id });
+  if (!item) {
+    throw new Error('Media item not found');
+  }
+  return normalizeMediaItem(item);
 }
 
-export function triggerRescan(rootId?: number): Promise<RescanResult> {
-  return jsonFetch<RescanResult>('/api/rescan', {
-    method: 'POST',
-    body: JSON.stringify(rootId ? { rootId } : {}),
+export async function triggerRescan(rootId?: number): Promise<RescanResult> {
+  requireTauri();
+  return invoke<RescanResult>('trigger_rescan', { rootId: rootId ?? null });
+}
+
+export async function addWatchedRoot(
+  folderPath: string,
+  label?: string
+): Promise<WatchedRoot> {
+  requireTauri();
+  return invoke<WatchedRoot>('add_watched_root', {
+    path: folderPath,
+    label: label?.trim() || null,
   });
 }
 
-export function addWatchedRoot(label: string, folderPath?: string): Promise<any> {
-  return jsonFetch('/api/roots', {
-    method: 'POST',
-    body: JSON.stringify({ label, path: folderPath }),
-  });
+export async function removeWatchedRoot(id: number): Promise<void> {
+  requireTauri();
+  await invoke('remove_watched_root', { id });
 }
 
-export function removeWatchedRoot(id: number): Promise<{ ok: boolean }> {
-  return jsonFetch(`/api/roots/${id}`, { method: 'DELETE' });
+export async function purgeOfflineMedia(rootId?: number): Promise<number> {
+  requireTauri();
+  return invoke<number>('purge_offline_media', { rootId: rootId ?? null });
 }
 
-export function toggleBenchmark(enable: boolean): Promise<{ totalMedia: number; durationMs: number }> {
-  return jsonFetch('/api/benchmark', {
-    method: 'POST',
-    body: JSON.stringify({ enable }),
-  });
+export async function setMediaRating(mediaIds: number[], rating: number): Promise<number> {
+  requireTauri();
+  return invoke<number>('set_media_rating', { mediaIds, rating });
 }
 
-export function setMediaRating(mediaIds: number[], rating: number): Promise<{ updated: number }> {
-  return jsonFetch('/api/media/rating', {
-    method: 'PATCH',
-    body: JSON.stringify({ mediaIds, rating }),
-  });
+export async function createTag(
+  name: string,
+  parentId: number | null
+): Promise<{ id: number; full_path: string }> {
+  requireTauri();
+  const [id, full_path] = await invoke<[number, string]>('create_tag', { name, parentId });
+  return { id, full_path };
 }
 
-export function createTag(name: string, parentId: number | null): Promise<{ id: number; full_path: string }> {
-  return jsonFetch('/api/tags', {
-    method: 'POST',
-    body: JSON.stringify({ name, parentId }),
-  });
+export async function renameTag(id: number, name: string): Promise<void> {
+  requireTauri();
+  await invoke('rename_tag', { id, name });
 }
 
-export function renameTag(id: number, name: string): Promise<{ ok: boolean }> {
-  return jsonFetch(`/api/tags/${id}`, {
-    method: 'PATCH',
-    body: JSON.stringify({ name }),
-  });
+export async function mergeTags(sourceTagId: number, targetTagId: number): Promise<void> {
+  requireTauri();
+  await invoke('merge_tags', { sourceTagId, targetTagId });
 }
 
-export function mergeTags(sourceTagId: number, targetTagId: number): Promise<{ ok: boolean }> {
-  return jsonFetch('/api/tags/merge', {
-    method: 'POST',
-    body: JSON.stringify({ sourceTagId, targetTagId }),
-  });
+export async function deleteTag(id: number): Promise<void> {
+  requireTauri();
+  await invoke('delete_tag', { id });
 }
 
-export function deleteTag(id: number): Promise<{ ok: boolean }> {
-  return jsonFetch(`/api/tags/${id}`, { method: 'DELETE' });
+export async function addTagToMedia(mediaIds: number[], tagId: number): Promise<void> {
+  requireTauri();
+  await invoke('add_tag_to_media', { mediaIds, tagId });
 }
 
-export function addTagToMedia(mediaIds: number[], tagId: number): Promise<{ ok: boolean }> {
-  return jsonFetch('/api/media/tags', {
-    method: 'POST',
-    body: JSON.stringify({ mediaIds, tagId }),
-  });
+export async function removeTagFromMedia(mediaIds: number[], tagId: number): Promise<void> {
+  requireTauri();
+  await invoke('remove_tag_from_media', { mediaIds, tagId });
 }
 
-export function removeTagFromMedia(mediaIds: number[], tagId: number): Promise<{ ok: boolean }> {
-  return jsonFetch('/api/media/tags', {
-    method: 'DELETE',
-    body: JSON.stringify({ mediaIds, tagId }),
-  });
-}
-
-export function assignMediaGps(payload: {
+export async function assignMediaGps(payload: {
   mediaIds: number[];
   lat?: number;
   lon?: number;
   locationName?: string;
   copyFromMediaId?: number;
   clear?: boolean;
-}): Promise<{ updated: number; lat: number | null; lon: number | null; location_name: string | null }> {
-  return jsonFetch('/api/media/gps', {
-    method: 'PATCH',
-    body: JSON.stringify(payload),
-  });
+}): Promise<number> {
+  requireTauri();
+  return invoke<number>('assign_media_gps', { payload });
 }
 
-export function fetchFaceReviewQueue(threshold: number): Promise<FaceRegion[]> {
-  return jsonFetch<FaceRegion[]>(`/api/faces/review?threshold=${threshold}`);
+export async function fetchFaceReviewQueue(threshold: number): Promise<FaceRegion[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  const rows = await invoke<FaceRegion[]>('get_face_review_queue', { threshold });
+  return rows.map((f) => ({
+    ...f,
+    media_thumb_url: f.media_thumb_url ? resolveFolioUrl(f.media_thumb_url) : f.media_thumb_url,
+    media_url: f.media_url ? resolveFolioUrl(f.media_url) : f.media_url,
+  }));
 }
 
-export function submitFaceDecision(
+export async function submitFaceDecision(
   faceId: number,
   payload: { action: 'confirm' | 'reject' | 'assign_new'; personId?: number; newPersonName?: string }
-): Promise<{ ok: boolean }> {
-  return jsonFetch(`/api/faces/${faceId}/decision`, {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  });
+): Promise<void> {
+  requireTauri();
+  await invoke('submit_face_decision', { faceId, payload });
 }
 
-export function runLocalFaceScan(threshold: number): Promise<{ scanned: number; matched: number }> {
-  return jsonFetch('/api/faces/scan', {
-    method: 'POST',
-    body: JSON.stringify({ threshold }),
-  });
+export async function renamePerson(id: number, name: string): Promise<void> {
+  requireTauri();
+  await invoke('rename_person', { id, name });
 }
 
-export function renamePerson(id: number, name: string): Promise<{ ok: boolean }> {
-  return jsonFetch(`/api/people/${id}`, {
-    method: 'PATCH',
-    body: JSON.stringify({ name }),
-  });
-}
-
-export function mergePeople(sourcePersonId: number, targetPersonId: number): Promise<{ ok: boolean }> {
-  return jsonFetch('/api/people/merge', {
-    method: 'POST',
-    body: JSON.stringify({ sourcePersonId, targetPersonId }),
-  });
+export async function mergePeople(sourcePersonId: number, targetPersonId: number): Promise<void> {
+  requireTauri();
+  await invoke('merge_people', { sourcePersonId, targetPersonId });
 }

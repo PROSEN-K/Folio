@@ -103,6 +103,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <Folder className="h-3.5 w-3.5 shrink-0 text-[#8B93A3]" />
             )}
             <span className="truncate font-medium">{node.name}</span>
+            {node.is_offline && (
+              <span className="shrink-0 font-mono text-[10px] text-[#E5A93B]">offline</span>
+            )}
           </button>
           <span className="shrink-0 font-mono text-[11px] tabular-nums text-[#7E8594]">
             {node.media_count.toLocaleString()}

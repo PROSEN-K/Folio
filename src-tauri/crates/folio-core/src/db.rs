@@ -1,0 +1,1250 @@
+use crate::exiftool::resolve_exiftool_path;
+use crate::models::*;
+use crate::tiles::count_cached_tiles;
+use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+use std::time::Instant;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum DbError {
+    #[error("SQLite error: {0}")]
+    Sql(#[from] rusqlite::Error),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("{0}")]
+    Validation(String),
+}
+
+pub const SCHEMA_SQL: &str = r#"-- Folio Local SQLite Schema (WAL mode, zero sidecars, strictly read-only media files)
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS watched_roots (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  path TEXT NOT NULL UNIQUE,
+  label TEXT NOT NULL,
+  is_offline INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  last_scanned_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS folders (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  root_id INTEGER NOT NULL REFERENCES watched_roots(id) ON DELETE CASCADE,
+  rel_path TEXT NOT NULL,
+  name TEXT NOT NULL,
+  parent_id INTEGER REFERENCES folders(id) ON DELETE CASCADE,
+  UNIQUE(root_id, rel_path)
+);
+
+CREATE TABLE IF NOT EXISTS media (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  content_hash TEXT NOT NULL UNIQUE,
+  folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+  rel_path TEXT NOT NULL,
+  filename TEXT NOT NULL,
+  format TEXT NOT NULL CHECK(format IN ('JPG', 'HEIC', 'MP4')),
+  media_type TEXT NOT NULL CHECK(media_type IN ('photo', 'video')),
+  file_size INTEGER NOT NULL DEFAULT 0,
+  mtime_ms INTEGER NOT NULL DEFAULT 0,
+  width INTEGER NOT NULL DEFAULT 0,
+  height INTEGER NOT NULL DEFAULT 0,
+  duration_sec REAL,
+  orientation INTEGER NOT NULL DEFAULT 1,
+  taken_at TEXT NOT NULL,
+  camera_make TEXT,
+  camera_model TEXT,
+  lens_model TEXT,
+  focal_length TEXT,
+  aperture TEXT,
+  shutter_speed TEXT,
+  iso INTEGER,
+  lat REAL,
+  lon REAL,
+  location_name TEXT,
+  rating INTEGER NOT NULL DEFAULT 0 CHECK(rating BETWEEN 0 AND 5),
+  is_missing INTEGER NOT NULL DEFAULT 0,
+  is_offline INTEGER NOT NULL DEFAULT 0,
+  thumb_file TEXT NOT NULL DEFAULT '',
+  source_file TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS tags (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  parent_id INTEGER REFERENCES tags(id) ON DELETE CASCADE,
+  full_path TEXT NOT NULL UNIQUE,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS media_tags (
+  media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+  tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+  source TEXT NOT NULL DEFAULT 'user',
+  PRIMARY KEY (media_id, tag_id)
+);
+
+CREATE TABLE IF NOT EXISTS people (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL UNIQUE,
+  cover_face_id INTEGER,
+  embedding_json TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS face_regions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+  person_id INTEGER REFERENCES people(id) ON DELETE SET NULL,
+  suggested_person_id INTEGER REFERENCES people(id) ON DELETE SET NULL,
+  status TEXT NOT NULL CHECK(status IN ('confirmed', 'suggested', 'unassigned', 'rejected')),
+  confidence REAL NOT NULL DEFAULT 0,
+  x REAL NOT NULL,
+  y REAL NOT NULL,
+  w REAL NOT NULL,
+  h REAL NOT NULL,
+  embedding_json TEXT,
+  source TEXT NOT NULL CHECK(source IN ('xmp_mwg', 'ms_photo', 'local_onnx', 'manual')),
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS rescan_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  root_id INTEGER REFERENCES watched_roots(id) ON DELETE CASCADE,
+  started_at TEXT NOT NULL,
+  finished_at TEXT NOT NULL,
+  added_count INTEGER NOT NULL DEFAULT 0,
+  moved_count INTEGER NOT NULL DEFAULT 0,
+  deleted_count INTEGER NOT NULL DEFAULT 0,
+  unchanged_count INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_media_taken_at ON media(taken_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_media_folder ON media(folder_id);
+CREATE INDEX IF NOT EXISTS idx_media_hash ON media(content_hash);
+CREATE INDEX IF NOT EXISTS idx_media_source ON media(source_file);
+CREATE INDEX IF NOT EXISTS idx_media_rating ON media(rating);
+CREATE INDEX IF NOT EXISTS idx_media_offline ON media(is_offline);
+CREATE INDEX IF NOT EXISTS idx_media_type_fmt ON media(media_type, format);
+CREATE INDEX IF NOT EXISTS idx_media_gps ON media(lat, lon) WHERE lat IS NOT NULL AND lon IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_media_tags_tag ON media_tags(tag_id, media_id);
+CREATE INDEX IF NOT EXISTS idx_faces_media ON face_regions(media_id);
+CREATE INDEX IF NOT EXISTS idx_faces_person ON face_regions(person_id);
+CREATE INDEX IF NOT EXISTS idx_faces_status ON face_regions(status, confidence DESC);
+"#;
+
+pub struct FolioDb {
+    pub db_path: PathBuf,
+    pub thumb_dir: PathBuf,
+    pub tile_dir: PathBuf,
+    pub exiftool_override: Option<PathBuf>,
+}
+
+impl FolioDb {
+    pub fn new(data_dir: PathBuf, cache_dir: PathBuf, exiftool_override: Option<PathBuf>) -> Result<Self, DbError> {
+        fs::create_dir_all(&data_dir)?;
+        let thumb_dir = cache_dir.join("thumbs");
+        let tile_dir = cache_dir.join("tiles");
+        fs::create_dir_all(&thumb_dir)?;
+        fs::create_dir_all(&tile_dir)?;
+
+        let db_path = data_dir.join("folio.db");
+        let this = Self {
+            db_path,
+            thumb_dir,
+            tile_dir,
+            exiftool_override,
+        };
+        let conn = this.connect()?;
+        conn.execute_batch(SCHEMA_SQL)?;
+        // Safe migrations if opening an older schema without is_offline
+        let _ = conn.execute("ALTER TABLE watched_roots ADD COLUMN is_offline INTEGER NOT NULL DEFAULT 0", []);
+        let _ = conn.execute("ALTER TABLE media ADD COLUMN is_offline INTEGER NOT NULL DEFAULT 0", []);
+        Ok(this)
+    }
+
+    pub fn connect(&self) -> Result<Connection, DbError> {
+        let conn = Connection::open(&self.db_path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
+        )?;
+        Ok(conn)
+    }
+
+    pub fn media_thumb_url(thumb_file: &str) -> String {
+        if thumb_file.is_empty() {
+            String::new()
+        } else {
+            format!("folio://localhost/thumb/{}", thumb_file)
+        }
+    }
+
+    pub fn media_file_url(media_id: i64) -> String {
+        format!("folio://localhost/media/{}", media_id)
+    }
+
+    pub fn bootstrap(&self) -> Result<BootstrapResponse, DbError> {
+        let conn = self.connect()?;
+
+        let mut stmt = conn.prepare(
+            "SELECT wr.id, wr.path, wr.label, wr.is_offline, wr.created_at, wr.last_scanned_at,
+                    (SELECT COUNT(*) FROM media m JOIN folders f ON m.folder_id = f.id WHERE f.root_id = wr.id) as media_count
+             FROM watched_roots wr
+             ORDER BY wr.id ASC",
+        )?;
+        let roots: Vec<WatchedRoot> = stmt
+            .query_map([], |row| {
+                Ok(WatchedRoot {
+                    id: row.get(0)?,
+                    path: row.get(1)?,
+                    label: row.get(2)?,
+                    is_offline: row.get::<_, i64>(3)? != 0,
+                    created_at: row.get(4)?,
+                    last_scanned_at: row.get(5)?,
+                    media_count: row.get(6)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+
+        let (total_media, photos_count, videos_count, has_gps_count, no_gps_count, offline_count): (
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+        ) = conn.query_row(
+            "SELECT
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN media_type = 'photo' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN media_type = 'video' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN lat IS NOT NULL AND lon IS NOT NULL THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN lat IS NULL OR lon IS NULL THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN is_offline = 1 THEN 1 ELSE 0 END), 0)
+             FROM media",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+        )?;
+
+        let pending_faces_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM face_regions WHERE status IN ('suggested', 'unassigned')",
+            [],
+            |r| r.get(0),
+        )?;
+        let tags_count: i64 = conn.query_row("SELECT COUNT(*) FROM tags", [], |r| r.get(0))?;
+        let people = build_people_list(&conn)?;
+        let folders = build_folder_tree(&conn)?;
+        let tags = build_tag_tree(&conn)?;
+
+        let mut scan_stmt = conn.prepare(
+            "SELECT rl.id, COALESCE(wr.label, 'Archive'), rl.started_at, rl.finished_at,
+                    rl.added_count, rl.moved_count, rl.deleted_count, rl.unchanged_count
+             FROM rescan_log rl
+             LEFT JOIN watched_roots wr ON rl.root_id = wr.id
+             ORDER BY rl.id DESC LIMIT 8",
+        )?;
+        let recent_scans: Vec<RecentScanEntry> = scan_stmt
+            .query_map([], |r| {
+                Ok(RecentScanEntry {
+                    id: r.get(0)?,
+                    root_label: r.get(1)?,
+                    started_at: r.get(2)?,
+                    finished_at: r.get(3)?,
+                    added_count: r.get(4)?,
+                    moved_count: r.get(5)?,
+                    deleted_count: r.get(6)?,
+                    unchanged_count: r.get(7)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+
+        let db_size_kb = fs::metadata(&self.db_path).map(|m| m.len() / 1024).unwrap_or(0);
+        let exif_path = resolve_exiftool_path(self.exiftool_override.as_deref());
+
+        Ok(BootstrapResponse {
+            roots,
+            folders,
+            tags,
+            stats: LibraryStats {
+                total_media,
+                photos_count,
+                videos_count,
+                has_gps_count,
+                no_gps_count,
+                offline_count,
+                pending_faces_count,
+                people_count: people.len() as i64,
+                tags_count,
+                cached_tiles_count: count_cached_tiles(&self.tile_dir),
+                db_size_kb,
+            },
+            people,
+            recent_scans,
+            schema_sql: SCHEMA_SQL.to_string(),
+            exiftool_available: exif_path.is_some(),
+            exiftool_path: exif_path.map(|p| p.to_string_lossy().to_string()),
+        })
+    }
+
+    /// Add any absolute path on disk (local drive, external USB volume, or NAS share).
+    pub fn add_watched_root(&self, abs_path: &str, label: Option<&str>) -> Result<WatchedRoot, DbError> {
+        let trimmed = abs_path.trim();
+        if trimmed.is_empty() {
+            return Err(DbError::Validation("Folder path is required".into()));
+        }
+        let path_buf = PathBuf::from(trimmed);
+        if !path_buf.is_absolute() {
+            return Err(DbError::Validation("Watched root must be an absolute path".into()));
+        }
+        let normalized = path_buf.to_string_lossy().to_string();
+        let default_label = path_buf
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| normalized.clone());
+        let final_label = label
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or(default_label);
+
+        let is_offline = if path_buf.is_dir() { 0 } else { 1 };
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO watched_roots (path, label, is_offline) VALUES (?1, ?2, ?3)",
+            params![normalized, final_label, is_offline],
+        )?;
+        let id = conn.last_insert_rowid();
+        // Ensure root folder node exists immediately so it appears in sidebar
+        conn.execute(
+            "INSERT OR IGNORE INTO folders (root_id, rel_path, name, parent_id) VALUES (?1, '', ?2, NULL)",
+            params![id, final_label],
+        )?;
+
+        Ok(WatchedRoot {
+            id,
+            path: normalized,
+            label: final_label,
+            is_offline: is_offline != 0,
+            created_at: chrono::Utc::now().to_rfc3339(),
+            last_scanned_at: None,
+            media_count: 0,
+        })
+    }
+
+    pub fn remove_watched_root(&self, root_id: i64) -> Result<(), DbError> {
+        let conn = self.connect()?;
+        conn.execute("DELETE FROM watched_roots WHERE id = ?1", params![root_id])?;
+        Ok(())
+    }
+
+    /// Explicit user action to delete offline/missing files from the database (never runs automatically).
+    pub fn purge_offline_media(&self, root_id: Option<i64>) -> Result<usize, DbError> {
+        let conn = self.connect()?;
+        let count = if let Some(rid) = root_id {
+            conn.execute(
+                "DELETE FROM media WHERE is_offline = 1 AND folder_id IN (SELECT id FROM folders WHERE root_id = ?1)",
+                params![rid],
+            )?
+        } else {
+            conn.execute("DELETE FROM media WHERE is_offline = 1", [])?
+        };
+        Ok(count)
+    }
+
+    pub fn query_media(&self, filter: &MediaFilter, lite: bool) -> Result<MediaQueryResult, DbError> {
+        let t0 = Instant::now();
+        let conn = self.connect()?;
+
+        let mut clauses: Vec<String> = Vec::new();
+        let mut values: Vec<rusqlite::types::Value> = Vec::new();
+
+        if let Some(fid) = filter.folder_id {
+            let ids = get_descendant_folder_ids(&conn, fid)?;
+            if !ids.is_empty() {
+                let ph = vec!["?"; ids.len()].join(",");
+                clauses.push(format!("m.folder_id IN ({})", ph));
+                for id in ids {
+                    values.push(rusqlite::types::Value::Integer(id));
+                }
+            }
+        }
+
+        if let Some(tid) = filter.tag_id {
+            let ids = get_descendant_tag_ids(&conn, tid)?;
+            if !ids.is_empty() {
+                let ph = vec!["?"; ids.len()].join(",");
+                clauses.push(format!(
+                    "EXISTS (SELECT 1 FROM media_tags mt WHERE mt.media_id = m.id AND mt.tag_id IN ({}))",
+                    ph
+                ));
+                for id in ids {
+                    values.push(rusqlite::types::Value::Integer(id));
+                }
+            }
+        }
+
+        if let Some(pid) = filter.person_id {
+            clauses.push(
+                "EXISTS (SELECT 1 FROM face_regions fr WHERE fr.media_id = m.id AND fr.person_id = ? AND fr.status = 'confirmed')".to_string(),
+            );
+            values.push(rusqlite::types::Value::Integer(pid));
+        }
+
+        if filter.min_rating > 0 && filter.min_rating <= 5 {
+            clauses.push("m.rating >= ?".to_string());
+            values.push(rusqlite::types::Value::Integer(filter.min_rating));
+        }
+
+        if filter.media_type == "photo" || filter.media_type == "video" {
+            clauses.push("m.media_type = ?".to_string());
+            values.push(rusqlite::types::Value::Text(filter.media_type.clone()));
+        }
+
+        if filter.format == "JPG" || filter.format == "HEIC" || filter.format == "MP4" {
+            clauses.push("m.format = ?".to_string());
+            values.push(rusqlite::types::Value::Text(filter.format.clone()));
+        }
+
+        if filter.gps == "has_gps" {
+            clauses.push("m.lat IS NOT NULL AND m.lon IS NOT NULL".to_string());
+        } else if filter.gps == "no_gps" {
+            clauses.push("(m.lat IS NULL OR m.lon IS NULL)".to_string());
+        }
+
+        if !filter.date_from.trim().is_empty() {
+            clauses.push("m.taken_at >= ?".to_string());
+            values.push(rusqlite::types::Value::Text(filter.date_from.trim().to_string()));
+        }
+        if !filter.date_to.trim().is_empty() {
+            clauses.push("m.taken_at <= ?".to_string());
+            values.push(rusqlite::types::Value::Text(format!("{}T23:59:59", filter.date_to.trim())));
+        }
+
+        if !filter.q.trim().is_empty() {
+            let like = format!("%{}%", filter.q.trim());
+            clauses.push(
+                "(m.filename LIKE ? OR m.rel_path LIKE ? OR COALESCE(m.camera_model, '') LIKE ? OR COALESCE(m.location_name, '') LIKE ? OR EXISTS (SELECT 1 FROM media_tags mt JOIN tags t ON mt.tag_id = t.id WHERE mt.media_id = m.id AND t.full_path LIKE ?) OR EXISTS (SELECT 1 FROM face_regions fr JOIN people p ON fr.person_id = p.id WHERE fr.media_id = m.id AND fr.status = 'confirmed' AND p.name LIKE ?))".to_string(),
+            );
+            for _ in 0..6 {
+                values.push(rusqlite::types::Value::Text(like.clone()));
+            }
+        }
+
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+
+        let order_sql = match filter.sort_by.as_str() {
+            "taken_asc" => "ORDER BY m.taken_at ASC, m.id ASC",
+            "rating_desc" => "ORDER BY m.rating DESC, m.taken_at DESC",
+            "name_asc" => "ORDER BY m.filename ASC",
+            _ => "ORDER BY m.taken_at DESC, m.id DESC",
+        };
+
+        let sql = format!(
+            "SELECT m.id, m.content_hash, m.folder_id, f.rel_path, wr.label, m.rel_path, m.source_file,
+                    m.filename, m.format, m.media_type, m.file_size, m.width, m.height, m.duration_sec,
+                    m.orientation, m.taken_at, m.camera_make, m.camera_model, m.lens_model,
+                    m.focal_length, m.aperture, m.shutter_speed, m.iso, m.lat, m.lon, m.location_name,
+                    m.rating, m.is_offline, m.thumb_file
+             FROM media m
+             JOIN folders f ON m.folder_id = f.id
+             JOIN watched_roots wr ON f.root_id = wr.id
+             {} {}",
+            where_sql, order_sql
+        );
+
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |row| {
+            let id: i64 = row.get(0)?;
+            let folder_rel: String = row.get(3)?;
+            let root_label: String = row.get(4)?;
+            let thumb_file: String = row.get(28)?;
+            Ok(MediaItem {
+                id,
+                content_hash: row.get(1)?,
+                folder_id: row.get(2)?,
+                folder_path: if folder_rel.is_empty() { root_label.clone() } else { folder_rel },
+                root_label,
+                rel_path: row.get(5)?,
+                source_file: row.get(6)?,
+                filename: row.get(7)?,
+                format: row.get(8)?,
+                media_type: row.get(9)?,
+                file_size: row.get(10)?,
+                width: row.get(11)?,
+                height: row.get(12)?,
+                duration_sec: row.get(13)?,
+                orientation: row.get(14)?,
+                taken_at: row.get(15)?,
+                camera_make: row.get(16)?,
+                camera_model: row.get(17)?,
+                lens_model: row.get(18)?,
+                focal_length: row.get(19)?,
+                aperture: row.get(20)?,
+                shutter_speed: row.get(21)?,
+                iso: row.get(22)?,
+                lat: row.get(23)?,
+                lon: row.get(24)?,
+                location_name: row.get(25)?,
+                rating: row.get(26)?,
+                is_offline: row.get::<_, i64>(27)? != 0,
+                thumb_url: Self::media_thumb_url(&thumb_file),
+                media_url: Self::media_file_url(id),
+                tags: Vec::new(),
+                faces: Vec::new(),
+            })
+        })?;
+
+        let mut items: Vec<MediaItem> = rows.collect::<Result<_, _>>()?;
+        if !lite && items.len() <= 400 && !items.is_empty() {
+            hydrate_tags_and_faces(&conn, &mut items)?;
+        }
+
+        let total = items.len();
+        Ok(MediaQueryResult {
+            items,
+            total,
+            query_ms: t0.elapsed().as_millis() as u64,
+        })
+    }
+
+    pub fn get_media_by_id(&self, media_id: i64) -> Result<Option<MediaItem>, DbError> {
+        let conn = self.connect()?;
+        let row = conn
+            .query_row(
+                "SELECT m.id, m.content_hash, m.folder_id, f.rel_path, wr.label, m.rel_path, m.source_file,
+                        m.filename, m.format, m.media_type, m.file_size, m.width, m.height, m.duration_sec,
+                        m.orientation, m.taken_at, m.camera_make, m.camera_model, m.lens_model,
+                        m.focal_length, m.aperture, m.shutter_speed, m.iso, m.lat, m.lon, m.location_name,
+                        m.rating, m.is_offline, m.thumb_file
+                 FROM media m
+                 JOIN folders f ON m.folder_id = f.id
+                 JOIN watched_roots wr ON f.root_id = wr.id
+                 WHERE m.id = ?1",
+                params![media_id],
+                |row| {
+                    let id: i64 = row.get(0)?;
+                    let folder_rel: String = row.get(3)?;
+                    let root_label: String = row.get(4)?;
+                    let thumb_file: String = row.get(28)?;
+                    Ok(MediaItem {
+                        id,
+                        content_hash: row.get(1)?,
+                        folder_id: row.get(2)?,
+                        folder_path: if folder_rel.is_empty() { root_label.clone() } else { folder_rel },
+                        root_label,
+                        rel_path: row.get(5)?,
+                        source_file: row.get(6)?,
+                        filename: row.get(7)?,
+                        format: row.get(8)?,
+                        media_type: row.get(9)?,
+                        file_size: row.get(10)?,
+                        width: row.get(11)?,
+                        height: row.get(12)?,
+                        duration_sec: row.get(13)?,
+                        orientation: row.get(14)?,
+                        taken_at: row.get(15)?,
+                        camera_make: row.get(16)?,
+                        camera_model: row.get(17)?,
+                        lens_model: row.get(18)?,
+                        focal_length: row.get(19)?,
+                        aperture: row.get(20)?,
+                        shutter_speed: row.get(21)?,
+                        iso: row.get(22)?,
+                        lat: row.get(23)?,
+                        lon: row.get(24)?,
+                        location_name: row.get(25)?,
+                        rating: row.get(26)?,
+                        is_offline: row.get::<_, i64>(27)? != 0,
+                        thumb_url: Self::media_thumb_url(&thumb_file),
+                        media_url: Self::media_file_url(id),
+                        tags: Vec::new(),
+                        faces: Vec::new(),
+                    })
+                },
+            )
+            .optional()?;
+
+        if let Some(item) = row {
+            let mut list = vec![item];
+            hydrate_tags_and_faces(&conn, &mut list)?;
+            return Ok(list.into_iter().next());
+        }
+        Ok(None)
+    }
+
+    pub fn get_media_source_path(&self, media_id: i64) -> Result<Option<(PathBuf, String)>, DbError> {
+        let conn = self.connect()?;
+        let row = conn
+            .query_row(
+                "SELECT source_file, media_type FROM media WHERE id = ?1",
+                params![media_id],
+                |r| Ok((PathBuf::from(r.get::<_, String>(0)?), r.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn set_media_rating(&self, media_ids: &[i64], rating: i64) -> Result<usize, DbError> {
+        if !(0..=5).contains(&rating) {
+            return Err(DbError::Validation("Rating must be between 0 and 5".into()));
+        }
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        let mut updated = 0;
+        {
+            let mut stmt = tx.prepare("UPDATE media SET rating = ?1, updated_at = datetime('now') WHERE id = ?2")?;
+            for id in media_ids {
+                updated += stmt.execute(params![rating, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    pub fn create_tag(&self, name: &str, parent_id: Option<i64>) -> Result<(i64, String), DbError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(DbError::Validation("Tag name is required".into()));
+        }
+        let conn = self.connect()?;
+        let full_path = if let Some(pid) = parent_id {
+            let parent_path: String = conn.query_row(
+                "SELECT full_path FROM tags WHERE id = ?1",
+                params![pid],
+                |r| r.get(0),
+            )?;
+            format!("{} > {}", parent_path, trimmed)
+        } else {
+            trimmed.to_string()
+        };
+        conn.execute(
+            "INSERT INTO tags (name, parent_id, full_path) VALUES (?1, ?2, ?3)",
+            params![trimmed, parent_id, full_path],
+        )?;
+        Ok((conn.last_insert_rowid(), full_path))
+    }
+
+    pub fn rename_tag(&self, id: i64, name: &str) -> Result<(), DbError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(DbError::Validation("Tag name is required".into()));
+        }
+        let mut conn = self.connect()?;
+        conn.execute("UPDATE tags SET name = ?1 WHERE id = ?2", params![trimmed, id])?;
+        rebuild_tag_full_paths(&mut conn)?;
+        Ok(())
+    }
+
+    pub fn merge_tags(&self, source_tag_id: i64, target_tag_id: i64) -> Result<(), DbError> {
+        if source_tag_id == target_tag_id {
+            return Err(DbError::Validation("Select two distinct tags to merge".into()));
+        }
+        let mut conn = self.connect()?;
+        let descendants = get_descendant_tag_ids(&conn, source_tag_id)?;
+        if descendants.contains(&target_tag_id) {
+            return Err(DbError::Validation("Cannot merge a parent tag into its own child".into()));
+        }
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO media_tags (media_id, tag_id, source)
+             SELECT media_id, ?1, source FROM media_tags WHERE tag_id = ?2",
+            params![target_tag_id, source_tag_id],
+        )?;
+        tx.execute(
+            "UPDATE tags SET parent_id = ?1 WHERE parent_id = ?2",
+            params![target_tag_id, source_tag_id],
+        )?;
+        tx.execute("DELETE FROM tags WHERE id = ?1", params![source_tag_id])?;
+        tx.commit()?;
+        rebuild_tag_full_paths(&mut conn)?;
+        Ok(())
+    }
+
+    pub fn delete_tag(&self, id: i64) -> Result<(), DbError> {
+        let conn = self.connect()?;
+        conn.execute("DELETE FROM tags WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn add_tag_to_media(&self, media_ids: &[i64], tag_id: i64) -> Result<(), DbError> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR IGNORE INTO media_tags (media_id, tag_id, source) VALUES (?1, ?2, 'user')",
+            )?;
+            for mid in media_ids {
+                stmt.execute(params![mid, tag_id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn remove_tag_from_media(&self, media_ids: &[i64], tag_id: i64) -> Result<(), DbError> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare("DELETE FROM media_tags WHERE media_id = ?1 AND tag_id = ?2")?;
+            for mid in media_ids {
+                stmt.execute(params![mid, tag_id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn assign_media_gps(&self, payload: &GpsAssignPayload) -> Result<usize, DbError> {
+        if payload.media_ids.is_empty() {
+            return Err(DbError::Validation("No media IDs provided".into()));
+        }
+        let mut conn = self.connect()?;
+        let (lat, lon, loc): (Option<f64>, Option<f64>, Option<String>) = if payload.clear == Some(true) {
+            (None, None, None)
+        } else if let Some(src_id) = payload.copy_from_media_id {
+            let (s_lat, s_lon, s_loc): (Option<f64>, Option<f64>, Option<String>) = conn.query_row(
+                "SELECT lat, lon, location_name FROM media WHERE id = ?1",
+                params![src_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            if s_lat.is_none() || s_lon.is_none() {
+                return Err(DbError::Validation("Source photo does not have GPS coordinates".into()));
+            }
+            (s_lat, s_lon, s_loc)
+        } else {
+            let la = payload.lat.ok_or_else(|| DbError::Validation("Latitude required".into()))?;
+            let lo = payload.lon.ok_or_else(|| DbError::Validation("Longitude required".into()))?;
+            if !(-90.0..=90.0).contains(&la) || !(-180.0..=180.0).contains(&lo) {
+                return Err(DbError::Validation("Coordinates out of bounds".into()));
+            }
+            let name = payload
+                .location_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| format!("{:.4}°, {:.4}°", la, lo));
+            (Some(la), Some(lo), Some(name))
+        };
+
+        let tx = conn.transaction()?;
+        let mut updated = 0;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE media SET lat = ?1, lon = ?2, location_name = ?3, updated_at = datetime('now') WHERE id = ?4",
+            )?;
+            for id in &payload.media_ids {
+                updated += stmt.execute(params![lat, lon, loc, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    pub fn get_face_review_queue(&self, threshold: f64) -> Result<Vec<FaceRegion>, DbError> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT fr.id, fr.media_id, fr.person_id, p.name, fr.suggested_person_id, sp.name,
+                    fr.status, fr.confidence, fr.x, fr.y, fr.w, fr.h, fr.source,
+                    m.filename, m.thumb_file, m.taken_at
+             FROM face_regions fr
+             JOIN media m ON fr.media_id = m.id
+             LEFT JOIN people p ON fr.person_id = p.id
+             LEFT JOIN people sp ON fr.suggested_person_id = sp.id
+             WHERE fr.status IN ('suggested', 'unassigned')
+               AND (fr.status = 'unassigned' OR fr.confidence >= ?1)
+             ORDER BY fr.confidence DESC, fr.id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![threshold], |r| {
+                let media_id: i64 = r.get(1)?;
+                let thumb_file: String = r.get(14)?;
+                Ok(FaceRegion {
+                    id: r.get(0)?,
+                    media_id,
+                    person_id: r.get(2)?,
+                    person_name: r.get(3)?,
+                    suggested_person_id: r.get(4)?,
+                    suggested_person_name: r.get(5)?,
+                    status: r.get(6)?,
+                    confidence: r.get(7)?,
+                    x: r.get(8)?,
+                    y: r.get(9)?,
+                    w: r.get(10)?,
+                    h: r.get(11)?,
+                    source: r.get(12)?,
+                    media_filename: r.get(13)?,
+                    media_thumb_url: Some(Self::media_thumb_url(&thumb_file)),
+                    media_url: Some(Self::media_file_url(media_id)),
+                    media_taken_at: r.get(15)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn submit_face_decision(&self, face_id: i64, payload: &FaceDecisionPayload) -> Result<(), DbError> {
+        let conn = self.connect()?;
+        match payload.action.as_str() {
+            "confirm" => {
+                let target_pid = match payload.person_id {
+                    Some(pid) => pid,
+                    None => conn
+                        .query_row(
+                            "SELECT suggested_person_id FROM face_regions WHERE id = ?1",
+                            params![face_id],
+                            |r| r.get::<_, Option<i64>>(0),
+                        )?
+                        .ok_or_else(|| DbError::Validation("No person selected".into()))?,
+                };
+                conn.execute(
+                    "UPDATE face_regions SET person_id = ?1, status = 'confirmed', confidence = 1.0 WHERE id = ?2",
+                    params![target_pid, face_id],
+                )?;
+                conn.execute(
+                    "UPDATE people SET cover_face_id = COALESCE(cover_face_id, ?1) WHERE id = ?2",
+                    params![face_id, target_pid],
+                )?;
+            }
+            "assign_new" => {
+                let name = payload
+                    .new_person_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| DbError::Validation("Person name required".into()))?;
+                let pid = ensure_person(&conn, name, Some(face_id))?;
+                conn.execute(
+                    "UPDATE face_regions SET person_id = ?1, suggested_person_id = ?1, status = 'confirmed', confidence = 1.0 WHERE id = ?2",
+                    params![pid, face_id],
+                )?;
+            }
+            "reject" => {
+                conn.execute(
+                    "UPDATE face_regions SET status = 'rejected', suggested_person_id = NULL WHERE id = ?1",
+                    params![face_id],
+                )?;
+            }
+            _ => return Err(DbError::Validation("Unknown face action".into())),
+        }
+        Ok(())
+    }
+
+    pub fn rename_person(&self, id: i64, name: &str) -> Result<(), DbError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(DbError::Validation("Person name required".into()));
+        }
+        let conn = self.connect()?;
+        conn.execute("UPDATE people SET name = ?1 WHERE id = ?2", params![trimmed, id])?;
+        Ok(())
+    }
+
+    pub fn merge_people(&self, source_id: i64, target_id: i64) -> Result<(), DbError> {
+        if source_id == target_id {
+            return Err(DbError::Validation("Select two distinct people".into()));
+        }
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE face_regions SET person_id = ?1 WHERE person_id = ?2",
+            params![target_id, source_id],
+        )?;
+        tx.execute(
+            "UPDATE face_regions SET suggested_person_id = ?1 WHERE suggested_person_id = ?2",
+            params![target_id, source_id],
+        )?;
+        tx.execute("DELETE FROM people WHERE id = ?1", params![source_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+pub fn ensure_folder_hierarchy(conn: &Connection, root_id: i64, root_label: &str, rel_dir: &str) -> Result<i64, DbError> {
+    let normalized = rel_dir.trim_matches('/').replace('\\', "/");
+    let root_folder_id: i64 = match conn
+        .query_row(
+            "SELECT id FROM folders WHERE root_id = ?1 AND rel_path = ''",
+            params![root_id],
+            |r| r.get(0),
+        )
+        .optional()?
+    {
+        Some(id) => id,
+        None => {
+            conn.execute(
+                "INSERT INTO folders (root_id, rel_path, name, parent_id) VALUES (?1, '', ?2, NULL)",
+                params![root_id, root_label],
+            )?;
+            conn.last_insert_rowid()
+        }
+    };
+
+    if normalized.is_empty() || normalized == "." {
+        return Ok(root_folder_id);
+    }
+
+    let mut parent_id = root_folder_id;
+    let mut running = String::new();
+    for part in normalized.split('/').filter(|p| !p.is_empty()) {
+        if !running.is_empty() {
+            running.push('/');
+        }
+        running.push_str(part);
+        let existing: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM folders WHERE root_id = ?1 AND rel_path = ?2",
+                params![root_id, running],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = existing {
+            parent_id = id;
+        } else {
+            conn.execute(
+                "INSERT INTO folders (root_id, rel_path, name, parent_id) VALUES (?1, ?2, ?3, ?4)",
+                params![root_id, running, part, parent_id],
+            )?;
+            parent_id = conn.last_insert_rowid();
+        }
+    }
+    Ok(parent_id)
+}
+
+pub fn ensure_tag_hierarchy(conn: &Connection, full_path: &str) -> Result<i64, DbError> {
+    let parts: Vec<&str> = full_path.split('>').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    let mut parent_id: Option<i64> = None;
+    let mut running = String::new();
+    let mut last_id = 0;
+
+    for part in parts {
+        if !running.is_empty() {
+            running.push_str(" > ");
+        }
+        running.push_str(part);
+        let existing: Option<i64> = conn
+            .query_row("SELECT id FROM tags WHERE full_path = ?1", params![running], |r| r.get(0))
+            .optional()?;
+        if let Some(id) = existing {
+            parent_id = Some(id);
+            last_id = id;
+        } else {
+            conn.execute(
+                "INSERT INTO tags (name, parent_id, full_path) VALUES (?1, ?2, ?3)",
+                params![part, parent_id, running],
+            )?;
+            let id = conn.last_insert_rowid();
+            parent_id = Some(id);
+            last_id = id;
+        }
+    }
+    Ok(last_id)
+}
+
+pub fn ensure_person(conn: &Connection, name: &str, cover_face_id: Option<i64>) -> Result<i64, DbError> {
+    if let Some(id) = conn
+        .query_row("SELECT id FROM people WHERE name = ?1", params![name], |r| r.get(0))
+        .optional()?
+    {
+        if let Some(cf) = cover_face_id {
+            conn.execute(
+                "UPDATE people SET cover_face_id = COALESCE(cover_face_id, ?1) WHERE id = ?2",
+                params![cf, id],
+            )?;
+        }
+        return Ok(id);
+    }
+    conn.execute(
+        "INSERT INTO people (name, cover_face_id) VALUES (?1, ?2)",
+        params![name, cover_face_id],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+fn get_descendant_folder_ids(conn: &Connection, folder_id: i64) -> Result<Vec<i64>, DbError> {
+    let mut stmt = conn.prepare(
+        "WITH RECURSIVE sub(id) AS (
+           SELECT id FROM folders WHERE id = ?1
+           UNION ALL
+           SELECT f.id FROM folders f JOIN sub s ON f.parent_id = s.id
+         )
+         SELECT id FROM sub",
+    )?;
+    let rows = stmt.query_map(params![folder_id], |r| r.get(0))?.collect::<Result<Vec<i64>, _>>()?;
+    Ok(rows)
+}
+
+fn get_descendant_tag_ids(conn: &Connection, tag_id: i64) -> Result<Vec<i64>, DbError> {
+    let mut stmt = conn.prepare(
+        "WITH RECURSIVE sub(id) AS (
+           SELECT id FROM tags WHERE id = ?1
+           UNION ALL
+           SELECT t.id FROM tags t JOIN sub s ON t.parent_id = s.id
+         )
+         SELECT id FROM sub",
+    )?;
+    let rows = stmt.query_map(params![tag_id], |r| r.get(0))?.collect::<Result<Vec<i64>, _>>()?;
+    Ok(rows)
+}
+
+fn rebuild_tag_full_paths(conn: &mut Connection) -> Result<(), DbError> {
+    let all: Vec<(i64, String, Option<i64>)> = {
+        let mut stmt = conn.prepare("SELECT id, name, parent_id FROM tags")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+    let by_id: HashMap<i64, (String, Option<i64>)> = all.iter().map(|(id, n, p)| (*id, (n.clone(), *p))).collect();
+    let tx = conn.transaction()?;
+    {
+        let mut upd = tx.prepare("UPDATE tags SET full_path = ?1 WHERE id = ?2")?;
+        for (id, name, parent_id) in &all {
+            let mut parts = vec![name.clone()];
+            let mut cur = *parent_id;
+            let mut depth = 0;
+            while let Some(pid) = cur {
+                if depth > 32 {
+                    break;
+                }
+                depth += 1;
+                if let Some((pname, next_p)) = by_id.get(&pid) {
+                    parts.push(pname.clone());
+                    cur = *next_p;
+                } else {
+                    break;
+                }
+            }
+            parts.reverse();
+            upd.execute(params![parts.join(" > "), id])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn hydrate_tags_and_faces(conn: &Connection, items: &mut [MediaItem]) -> Result<(), DbError> {
+    let ids: Vec<i64> = items.iter().map(|i| i.id).collect();
+    let ph = vec!["?"; ids.len()].join(",");
+    let sql_vals: Vec<rusqlite::types::Value> = ids.iter().map(|id| rusqlite::types::Value::Integer(*id)).collect();
+
+    let tag_sql = format!(
+        "SELECT mt.media_id, t.id, t.name, t.full_path
+         FROM media_tags mt JOIN tags t ON mt.tag_id = t.id
+         WHERE mt.media_id IN ({}) ORDER BY t.full_path ASC",
+        ph
+    );
+    let mut tags_by_media: HashMap<i64, Vec<MediaTagRef>> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(&tag_sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(sql_vals.iter()), |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                MediaTagRef {
+                    id: r.get(1)?,
+                    name: r.get(2)?,
+                    full_path: r.get(3)?,
+                },
+            ))
+        })?;
+        for row in rows {
+            let (mid, tag) = row?;
+            tags_by_media.entry(mid).or_default().push(tag);
+        }
+    }
+
+    let face_sql = format!(
+        "SELECT fr.id, fr.media_id, fr.person_id, p.name, fr.suggested_person_id, sp.name,
+                fr.status, fr.confidence, fr.x, fr.y, fr.w, fr.h, fr.source
+         FROM face_regions fr
+         LEFT JOIN people p ON fr.person_id = p.id
+         LEFT JOIN people sp ON fr.suggested_person_id = sp.id
+         WHERE fr.media_id IN ({})",
+        ph
+    );
+    let mut faces_by_media: HashMap<i64, Vec<FaceRegion>> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(&face_sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(sql_vals.iter()), |r| {
+            let mid: i64 = r.get(1)?;
+            Ok((
+                mid,
+                FaceRegion {
+                    id: r.get(0)?,
+                    media_id: mid,
+                    person_id: r.get(2)?,
+                    person_name: r.get(3)?,
+                    suggested_person_id: r.get(4)?,
+                    suggested_person_name: r.get(5)?,
+                    status: r.get(6)?,
+                    confidence: r.get(7)?,
+                    x: r.get(8)?,
+                    y: r.get(9)?,
+                    w: r.get(10)?,
+                    h: r.get(11)?,
+                    source: r.get(12)?,
+                    media_filename: None,
+                    media_thumb_url: None,
+                    media_url: None,
+                    media_taken_at: None,
+                },
+            ))
+        })?;
+        for row in rows {
+            let (mid, face) = row?;
+            faces_by_media.entry(mid).or_default().push(face);
+        }
+    }
+
+    for item in items.iter_mut() {
+        if let Some(t) = tags_by_media.remove(&item.id) {
+            item.tags = t;
+        }
+        if let Some(f) = faces_by_media.remove(&item.id) {
+            item.faces = f;
+        }
+    }
+    Ok(())
+}
+
+fn build_folder_tree(conn: &Connection) -> Result<Vec<FolderNode>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT f.id, f.root_id, f.rel_path, f.name, f.parent_id, wr.is_offline,
+                (SELECT COUNT(*) FROM media m WHERE m.folder_id = f.id) as direct_count
+         FROM folders f
+         JOIN watched_roots wr ON f.root_id = wr.id
+         ORDER BY f.root_id ASC, f.rel_path ASC",
+    )?;
+    let flat: Vec<FolderNode> = stmt
+        .query_map([], |r| {
+            Ok(FolderNode {
+                id: r.get(0)?,
+                root_id: r.get(1)?,
+                rel_path: r.get(2)?,
+                name: r.get(3)?,
+                parent_id: r.get(4)?,
+                is_offline: r.get::<_, i64>(5)? != 0,
+                media_count: r.get(6)?,
+                children: Vec::new(),
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+
+    let mut children_map: HashMap<Option<i64>, Vec<FolderNode>> = HashMap::new();
+    for node in flat {
+        children_map.entry(node.parent_id).or_default().push(node);
+    }
+
+    fn attach(parent: Option<i64>, map: &mut HashMap<Option<i64>, Vec<FolderNode>>) -> Vec<FolderNode> {
+        let mut list = map.remove(&parent).unwrap_or_default();
+        for node in &mut list {
+            node.children = attach(Some(node.id), map);
+            let child_sum: i64 = node.children.iter().map(|c| c.media_count).sum();
+            node.media_count += child_sum;
+        }
+        list
+    }
+
+    Ok(attach(None, &mut children_map))
+}
+
+fn build_tag_tree(conn: &Connection) -> Result<Vec<TagNode>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, name, parent_id, full_path FROM tags ORDER BY full_path ASC",
+    )?;
+    let flat: Vec<TagNode> = stmt
+        .query_map([], |r| {
+            Ok(TagNode {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                parent_id: r.get(2)?,
+                full_path: r.get(3)?,
+                media_count: 0,
+                children: Vec::new(),
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+
+    let mut children_map: HashMap<Option<i64>, Vec<TagNode>> = HashMap::new();
+    for mut node in flat {
+        let ids = get_descendant_tag_ids(conn, node.id)?;
+        let ph = vec!["?"; ids.len()].join(",");
+        let vals: Vec<rusqlite::types::Value> = ids.into_iter().map(rusqlite::types::Value::Integer).collect();
+        let sql = format!("SELECT COUNT(DISTINCT media_id) FROM media_tags WHERE tag_id IN ({})", ph);
+        node.media_count = conn.query_row(&sql, rusqlite::params_from_iter(vals.iter()), |r| r.get(0))?;
+        children_map.entry(node.parent_id).or_default().push(node);
+    }
+
+    fn attach(parent: Option<i64>, map: &mut HashMap<Option<i64>, Vec<TagNode>>) -> Vec<TagNode> {
+        let mut list = map.remove(&parent).unwrap_or_default();
+        for node in &mut list {
+            node.children = attach(Some(node.id), map);
+        }
+        list
+    }
+
+    Ok(attach(None, &mut children_map))
+}
+
+fn build_people_list(conn: &Connection) -> Result<Vec<PersonItem>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT p.id, p.name, p.cover_face_id,
+                (SELECT COUNT(DISTINCT fr.media_id) FROM face_regions fr WHERE fr.person_id = p.id AND fr.status = 'confirmed') as media_count
+         FROM people p
+         ORDER BY media_count DESC, p.name ASC",
+    )?;
+    let rows: Vec<(i64, String, Option<i64>, i64)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<Result<_, _>>()?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for (id, name, cover_face_id, media_count) in rows {
+        let face = conn
+            .query_row(
+                "SELECT fr.id, fr.media_id, fr.x, fr.y, fr.w, fr.h, m.thumb_file
+                 FROM face_regions fr
+                 JOIN media m ON fr.media_id = m.id
+                 WHERE fr.person_id = ?1 AND fr.status = 'confirmed'
+                 ORDER BY CASE WHEN fr.id = ?2 THEN 0 ELSE 1 END, fr.id ASC
+                 LIMIT 1",
+                params![id, cover_face_id.unwrap_or(-1)],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        FaceBox {
+                            x: r.get(2)?,
+                            y: r.get(3)?,
+                            w: r.get(4)?,
+                            h: r.get(5)?,
+                        },
+                        r.get::<_, String>(6)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        out.push(PersonItem {
+            id,
+            name,
+            cover_face_id: face.as_ref().map(|f| f.0),
+            cover_media_id: face.as_ref().map(|f| f.1),
+            cover_thumb_url: face.as_ref().map(|f| FolioDb::media_thumb_url(&f.3)),
+            cover_box: face.map(|f| f.2),
+            media_count,
+        });
+    }
+    Ok(out)
+}

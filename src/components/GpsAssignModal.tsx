@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import { Copy, MapPin, Trash2, X } from 'lucide-react';
-import { assignMediaGps } from '../api';
+import { assignMediaGps, getTileUrlTemplate } from '../api';
 import type { MediaItem } from '../types';
 
 interface GpsAssignModalProps {
@@ -37,7 +37,7 @@ export const GpsAssignModal: React.FC<GpsAssignModalProps> = ({
       zoom: 4,
     });
 
-    L.tileLayer('/api/tiles/{z}/{x}/{y}.png', { maxZoom: 18 }).addTo(map);
+    L.tileLayer(getTileUrlTemplate(), { maxZoom: 18 }).addTo(map);
 
     const marker = L.circleMarker([41.9028, 12.4964], {
       radius: 8,

@@ -6,12 +6,14 @@ import type { MediaItem } from '../types';
 
 interface VirtualMediaGridProps {
   items: MediaItem[];
+  totalLibraryCount: number;
   thumbSize: number;
   selectedIds: Set<number>;
   loading: boolean;
   onOpenItem: (index: number) => void;
   onToggleSelect: (id: number, index: number, shiftKey: boolean) => void;
   onClearFilters: () => void;
+  onAddFolder: () => void;
 }
 
 const GAP = 10;
@@ -19,12 +21,14 @@ const PADDING = 20;
 
 export const VirtualMediaGrid: React.FC<VirtualMediaGridProps> = ({
   items,
+  totalLibraryCount,
   thumbSize,
   selectedIds,
   loading,
   onOpenItem,
   onToggleSelect,
   onClearFilters,
+  onAddFolder,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [viewport, setViewport] = useState({ width: 1100, height: 760 });
@@ -98,6 +102,24 @@ export const VirtualMediaGrid: React.FC<VirtualMediaGridProps> = ({
   }
 
   if (!loading && items.length === 0) {
+    if (totalLibraryCount === 0) {
+      return (
+        <div className="flex flex-1 flex-col items-center justify-center p-12 text-center">
+          <p className="text-[16px] font-semibold text-white">Your Folio library is empty</p>
+          <p className="mt-2 max-w-md text-[13px] leading-relaxed text-[#8B93A3]">
+            Add any local folder, external drive, or NAS path. Folio indexes JPG, HEIC, and MP4 files in place without ever modifying or copying your originals.
+          </p>
+          <button
+            type="button"
+            onClick={onAddFolder}
+            className="mt-5 rounded-md bg-[#E5A93B] px-4 py-2 text-[13px] font-semibold text-[#111214] transition-colors hover:bg-[#F0B84C]"
+          >
+            Add Watched Folder
+          </button>
+        </div>
+      );
+    }
+
     return (
       <div className="flex flex-1 flex-col items-center justify-center p-12 text-center">
         <p className="text-[15px] font-medium text-[#E5E7EB]">No media matches the current filters</p>
@@ -194,13 +216,20 @@ export const VirtualMediaGrid: React.FC<VirtualMediaGridProps> = ({
                   <Check className="h-3.5 w-3.5 stroke-[2.5]" />
                 </button>
 
-                {/* Video duration overlay */}
-                {item.media_type === 'video' && (
-                  <div className="pointer-events-none absolute right-2 top-2 flex items-center gap-1 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-white">
-                    <Play className="h-2.5 w-2.5 fill-white" />
-                    <span>{formatDuration(item.duration_sec)}</span>
-                  </div>
-                )}
+                {/* Video duration / offline overlay */}
+                <div className="pointer-events-none absolute right-2 top-2 flex items-center gap-1">
+                  {item.is_offline && (
+                    <div className="rounded bg-black/80 px-1.5 py-0.5 font-mono text-[10px] text-[#E5A93B]">
+                      Offline
+                    </div>
+                  )}
+                  {item.media_type === 'video' && (
+                    <div className="flex items-center gap-1 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-white">
+                      <Play className="h-2.5 w-2.5 fill-white" />
+                      <span>{formatDuration(item.duration_sec)}</span>
+                    </div>
+                  )}
+                </div>
 
                 {/* Bottom scrim with filename, rating, and GPS glyph */}
                 <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/85 via-black/45 to-transparent px-2.5 pb-2 pt-7 opacity-95 transition-opacity">
