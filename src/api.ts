@@ -11,6 +11,7 @@ import type {
   RescanResult,
   ScanProgress,
   TagNode,
+  ThumbProgress,
   WatchedRoot,
 } from './types';
 
@@ -33,6 +34,8 @@ export interface BootstrapResponse {
   stats: LibraryStats;
   exiftoolAvailable: boolean;
   exiftoolPath: string | null;
+  ffmpegAvailable: boolean;
+  ffmpegPath: string | null;
 }
 
 export function isTauriRuntime(): boolean {
@@ -67,19 +70,23 @@ export function getTileUrlTemplate(): string {
       ? 'http://folio.localhost/tile/{z}/{x}/{y}.svg'
       : 'folio://localhost/tile/{z}/{x}/{y}.svg';
   }
-  const blankDarkTile =
+  return (
     'data:image/svg+xml,' +
     encodeURIComponent(
       '<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256"><rect width="256" height="256" fill="#13171F"/><path d="M0 0H256M0 0V256" stroke="#1F2531" stroke-width="0.6"/></svg>'
-    );
-  return blankDarkTile;
+    )
+  );
 }
 
 function normalizeMediaItem(item: MediaItem): MediaItem {
   return {
     ...item,
     thumb_url: resolveFolioUrl(item.thumb_url),
+    preview_url: resolveFolioUrl(item.preview_url),
+    full_preview_url: resolveFolioUrl(item.full_preview_url),
     media_url: resolveFolioUrl(item.media_url),
+    h264_url: resolveFolioUrl(item.h264_url),
+    motion_url: item.motion_url ? resolveFolioUrl(item.motion_url) : null,
     faces: (item.faces ?? []).map((f) => ({
       ...f,
       media_thumb_url: f.media_thumb_url ? resolveFolioUrl(f.media_thumb_url) : f.media_thumb_url,
@@ -110,14 +117,21 @@ const EMPTY_BOOTSTRAP: BootstrapResponse = {
     hasGpsCount: 0,
     noGpsCount: 0,
     offlineCount: 0,
+    missingCount: 0,
+    livePhotosCount: 0,
+    motionPhotosCount: 0,
+    pendingThumbsCount: 0,
     pendingFacesCount: 0,
     peopleCount: 0,
     tagsCount: 0,
     cachedTilesCount: 0,
+    thumbCacheKb: 0,
     dbSizeKb: 0,
   },
   exiftoolAvailable: false,
   exiftoolPath: null,
+  ffmpegAvailable: false,
+  ffmpegPath: null,
 };
 
 function requireTauri(): void {
@@ -160,6 +174,25 @@ export async function subscribeScanEvents(
   };
 }
 
+export async function subscribeThumbProgress(
+  onProgress: (p: ThumbProgress) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  const unlisten: UnlistenFn = await listen<ThumbProgress>('thumb-progress', (ev) => {
+    const p = ev.payload;
+    onProgress({
+      ...p,
+      thumbUrl: p.thumbUrl ? resolveFolioUrl(p.thumbUrl) : null,
+      previewUrl: p.previewUrl ? resolveFolioUrl(p.previewUrl) : null,
+    });
+  });
+  return () => {
+    unlisten();
+  };
+}
+
 export async function fetchBootstrap(): Promise<BootstrapResponse> {
   if (!isTauriRuntime()) {
     return EMPTY_BOOTSTRAP;
@@ -174,14 +207,17 @@ export async function fetchBootstrap(): Promise<BootstrapResponse> {
 export async function fetchMedia(
   filter: MediaFilter,
   lite = false
-): Promise<{ items: MediaItem[]; total: number; queryMs: number }> {
+): Promise<{ items: MediaItem[]; total: number; offset: number; queryMs: number }> {
   if (!isTauriRuntime()) {
-    return { items: [], total: 0, queryMs: 0 };
+    return { items: [], total: 0, offset: filter.offset ?? 0, queryMs: 0 };
   }
-  const res = await invoke<{ items: MediaItem[]; total: number; queryMs: number }>('query_media', {
-    filter,
-    lite,
-  });
+  const res = await invoke<{ items: MediaItem[]; total: number; offset: number; queryMs: number }>(
+    'query_media',
+    {
+      filter,
+      lite,
+    }
+  );
   return {
     ...res,
     items: res.items.map(normalizeMediaItem),
@@ -221,6 +257,16 @@ export async function removeWatchedRoot(id: number): Promise<void> {
 export async function purgeOfflineMedia(rootId?: number): Promise<number> {
   requireTauri();
   return invoke<number>('purge_offline_media', { rootId: rootId ?? null });
+}
+
+export async function forgetMissingMedia(rootId?: number): Promise<number> {
+  requireTauri();
+  return invoke<number>('forget_missing_media', { rootId: rootId ?? null });
+}
+
+export async function startThumbnailWorker(): Promise<void> {
+  requireTauri();
+  await invoke('start_thumbnail_worker');
 }
 
 export async function setMediaRating(mediaIds: number[], rating: number): Promise<number> {

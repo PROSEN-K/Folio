@@ -39,7 +39,12 @@ impl RootWatcher {
                         let relevant = event.paths.iter().any(|p| {
                             p.extension()
                                 .and_then(|e| e.to_str())
-                                .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "heic" | "mp4"))
+                                .map(|ext| {
+                                    matches!(
+                                        ext.to_ascii_lowercase().as_str(),
+                                        "jpg" | "jpeg" | "heic" | "heif" | "hif" | "png" | "mp4" | "mov"
+                                    )
+                                })
                                 .unwrap_or(false)
                         });
                         if relevant {

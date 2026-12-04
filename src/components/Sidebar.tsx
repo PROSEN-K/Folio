@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  AlertTriangle,
   ChevronDown,
   ChevronRight,
   Database,
@@ -171,7 +172,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
     filter.personId === null &&
     filter.gps === 'all' &&
     filter.mediaType === 'all' &&
-    filter.minRating === 0;
+    filter.minRating === 0 &&
+    !filter.missingOnly;
 
   return (
     <aside
@@ -196,6 +198,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   mediaType: 'all',
                   format: 'all',
                   minRating: 0,
+                  missingOnly: false,
                   q: '',
                   dateFrom: '',
                   dateTo: '',
@@ -277,6 +280,27 @@ export const Sidebar: React.FC<SidebarProps> = ({
               </span>
               <span className="font-mono text-[11px] tabular-nums text-[#7E8594]">
                 {(stats?.noGpsCount ?? 0).toLocaleString()}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onQuickFilter({ missingOnly: !filter.missingOnly })}
+              className={`flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-[13px] transition-colors ${
+                filter.missingOnly
+                  ? 'bg-[#252932] font-medium text-white'
+                  : 'text-[#C4C9D4] hover:bg-[#1C1F25] hover:text-white'
+              }`}
+            >
+              <span className="flex items-center gap-2">
+                <AlertTriangle
+                  className={`h-3.5 w-3.5 ${
+                    (stats?.missingCount ?? 0) > 0 ? 'text-[#E5A93B]' : 'text-[#8B93A3]'
+                  }`}
+                />
+                Missing Files
+              </span>
+              <span className="font-mono text-[11px] tabular-nums text-[#7E8594]">
+                {(stats?.missingCount ?? 0).toLocaleString()}
               </span>
             </button>
           </div>

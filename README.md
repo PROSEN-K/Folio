@@ -1,20 +1,31 @@
 # Folio — Local Offline Photo & Video Library (Tauri v2 + Rust + SQLite)
 
-Folio is a lightweight, strictly offline, read-only desktop manager for personal photo and video archives (`JPG`, `HEIC`, `MP4`).
+Folio is a lightweight, strictly offline, read-only desktop manager for personal photo and video archives (`JPG`, `HEIC`, `PNG`, `MP4`, `MOV`), including straight-from-phone iPhone and Samsung exports.
 
 - **Strictly read-only**: Folio never modifies, moves, renames, or writes sidecars next to your media files.
-- **Single local SQLite database (WAL mode)**: Stores all metadata, hierarchical tags, ratings, GPS overrides, and face regions in the OS app data directory (`folio.db`), with thumbnails and map tiles cached in the OS app cache directory.
-- **Fast incremental scanning**: Uses `walkdir` + `rayon` + `xxHash3` (first 1 MB + last 1 MB + file size) to skip unchanged files via `mtime + size`, re-link moved/renamed files by hash, and extract metadata in batches via a persistent **ExifTool** sidecar (`-stay_open True -json -G -n -struct`).
-- **Offline drive support**: Disconnected external drives or NAS shares are marked offline while preserving all metadata, tags, ratings, and cached previews. Records are only deleted when you explicitly purge offline files.
+- **Single local SQLite database (WAL mode)**: Stores all metadata, hierarchical tags, ratings, GPS overrides, and face regions in the OS app data directory (`folio.db`), with hash-keyed thumbnail/preview/map caches stored in `cache/` inside the app data directory.
+- **HEIC everywhere**: Uses native macOS `sips`, native Windows Imaging Component (WIC via `windows` crate) with a bundled dynamic **LGPL FFmpeg** fallback, and serves on-demand cached **2560px quality-85 EXIF-oriented JPEG previews** to the full-size viewer via `folio://localhost/preview/<id>`.
+- **Thumbnails & paging at scale**: Background `CPU count - 1` worker pool generates `256px` grid + `1024px` preview thumbnails (and 10%-duration video poster frames) without blocking the scan or UI, while the virtual grid pages directly from SQLite via `LIMIT/OFFSET`.
+- **Phone-native formats**: Handles iPhone Live Photos (paired by `ContentIdentifier` or basename, played on hover/press), Samsung Motion Photos (read-only embedded MP4 extraction to cache), HEVC/HDR tone-mapped thumbnails + cached H.264 SDR playback fallback, EXIF/QuickTime rotation, UTC + capture timezone offsets, filename date fallbacks, and ISO 6709 video GPS.
+- **Offline drives vs. missing files**: Disconnected drives stay marked **Offline** with browsable cached previews and editable metadata; files removed from online drives are flagged **Missing** with a dedicated filter and explicit `"Forget Missing Files"` confirmation dialog.
 
 ---
 
-## Prerequisites
+## Automated Desktop Builds (GitHub Actions)
+
+`.github/workflows/build-desktop.yml` builds and packages Folio on both **macOS (`macos-latest`, arm64 `.dmg`)** and **Windows 11 (`windows-latest`, x64 `.msi` / NSIS)**. The workflow:
+1. Runs `cargo test --manifest-path src-tauri/Cargo.toml -p folio-core` and `npm test`.
+2. Downloads official **ExifTool** (and on Windows, **BtbN LGPL shared FFmpeg**) at build time — binaries are never committed to Git.
+3. Builds the Tauri v2 desktop bundle and uploads `.dmg` and `.msi` installers as workflow artifacts.
+
+---
+
+## Prerequisites (Local Builds)
 
 1. **Node.js 20+** (clean `npm install` — no `--legacy-peer-deps` required)
 2. **Rust toolchain** via [rustup](https://rustup.rs/) (`rustc` 1.80+ and `cargo`)
 3. **ExifTool** (Phil Harvey, [exiftool.org](https://exiftool.org/)) bundled into `src-tauri/binaries/` or installed in `PATH`
-4. *(Optional)* **FFmpeg** in `PATH` for MP4 video frame thumbnails (and HEIC decoding on Windows; macOS uses built-in `sips`)
+4. **FFmpeg / FFprobe** (LGPL shared build bundled into `src-tauri/resources/ffmpeg/` on Windows, or installed in `PATH`) for MP4/MOV duration, 10% poster frames, HDR tone-mapping, and HEIC/H.264 fallback
 
 ---
 
@@ -29,7 +40,7 @@ xcode-select --install
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 source "$HOME/.cargo/env"
 
-# ExifTool (and optional FFmpeg for MP4 thumbnails)
+# ExifTool & FFmpeg
 brew install exiftool ffmpeg
 
 # Clean Node dependency install
@@ -37,32 +48,21 @@ npm install
 ```
 
 ### 2. Place the ExifTool sidecar for Tauri bundling
-Tauri v2 requires `src-tauri/binaries/exiftool-<target-triple>` before `tauri build` / `tauri dev`:
-
 ```bash
 TRIPLE=$(rustc -vV | awk '/host:/ { print $2 }')
-mkdir -p src-tauri/binaries
+mkdir -p src-tauri/binaries src-tauri/resources
 
-# Option A: Thin wrapper invoking Homebrew/system exiftool (smallest bundle)
 cat << 'EOF' > "src-tauri/binaries/exiftool-${TRIPLE}"
 #!/bin/sh
 exec /opt/homebrew/bin/exiftool "$@"
 EOF
 chmod +x "src-tauri/binaries/exiftool-${TRIPLE}"
-
-# Option B (self-contained app bundle): download Phil Harvey's Image-ExifTool tarball
-# and copy the `exiftool` script to src-tauri/binaries/exiftool-${TRIPLE}
-# along with its `lib/` folder into the app Resources directory.
 ```
-
-*(Note: on Intel Macs replace `/opt/homebrew/bin/exiftool` with `/usr/local/bin/exiftool`.)*
+*(On Intel Macs replace `/opt/homebrew/bin/exiftool` with `/usr/local/bin/exiftool`, or bundle the standalone Image-ExifTool tarball as in `.github/workflows/build-desktop.yml`.)*
 
 ### 3. Run or build the macOS `.app` / `.dmg`
 ```bash
-# Development mode (hot Vite UI + native WKWebView + Rust backend)
 npm run tauri:dev
-
-# Release build (.app and .dmg in src-tauri/target/release/bundle/)
 npm run tauri:build
 ```
 
@@ -71,52 +71,39 @@ npm run tauri:build
 ## Build Steps — Windows 11 (x64)
 
 ### 1. Install toolchain & dependencies
-1. Install **Visual Studio Build Tools 2022** with the **"Desktop development with C++"** workload (includes MSVC + Windows 11 SDK).
-2. Install **Rust** from [rustup.rs](https://rustup.rs/) (choose the default `x86_64-pc-windows-msvc` toolchain).
-3. Install **Node.js 20 LTS** (Windows 11 already includes Microsoft Edge WebView2 Runtime).
-4. *(Optional)* Install FFmpeg for MP4/HEIC thumbnails:
-   ```powershell
-   winget install Gyan.FFmpeg
-   ```
-5. Install frontend packages cleanly (no flags needed):
+1. Install **Visual Studio Build Tools 2022** with **"Desktop development with C++"** (MSVC + Windows 11 SDK).
+2. Install **Rust** (`x86_64-pc-windows-msvc`) from [rustup.rs](https://rustup.rs/).
+3. Install **Node.js 20 LTS** (Windows 11 includes Edge WebView2 Runtime).
+4. Install frontend dependencies cleanly:
    ```powershell
    npm install
    ```
 
-### 2. Download & place the official ExifTool Windows 64-bit sidecar
-```powershell
-New-Item -ItemType Directory -Force -Path src-tauri\binaries | Out-Null
+### 2. Place ExifTool sidecar & LGPL shared FFmpeg
+1. Download the official Windows 64-bit ExifTool zip from [exiftool.org](https://exiftool.org/).
+   - Copy `exiftool(-k).exe` to `src-tauri\binaries\exiftool-x86_64-pc-windows-msvc.exe`
+   - Copy `exiftool_files\` to `src-tauri\resources\exiftool_files\`
+2. Download the dynamic LGPL FFmpeg build (`ffmpeg-master-latest-win64-lgpl-shared.zip`) from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases) and extract its `bin\` (`ffmpeg.exe`, `ffprobe.exe`, `*.dll`) into `src-tauri\resources\ffmpeg\`.
 
-# Download Phil Harvey's official Windows 64-bit ExifTool zip from https://exiftool.org/
-# Extract it, then copy exiftool(-k).exe -> src-tauri\binaries\exiftool-x86_64-pc-windows-msvc.exe
-# and copy the extracted exiftool_files\ folder into src-tauri\binaries\exiftool_files\
-# (and into src-tauri\target\release\exiftool_files\ next to the built exe, or add exiftool.exe to PATH).
-```
-
-### 3. Run or build the Windows `.msi` / `.exe` (NSIS) installer
+### 3. Run or build the Windows `.msi` / `.exe` installer
 ```powershell
-# Development mode
 npm run tauri:dev
-
-# Release installers (in src-tauri\target\release\bundle\msi\ and ...\nsis\)
 npm run tauri:build
 ```
 
 ---
 
-## Running the Rust Core Unit Tests & CLI Scanner Benchmark
-
-The pure Rust indexing/database engine lives in `src-tauri/crates/folio-core` and can be tested and benchmarked directly from the command line without launching the GUI:
+## Running Core Tests & 5,000-File Benchmark
 
 ```bash
-# Run Rust unit tests (xxHash3, ExifTool JSON parser, offline drive retention, move re-linking)
+# Rust core tests (xxHash3, ExifTool metadata, phone formats, offline vs missing, move re-linking)
 cargo test --manifest-path src-tauri/Cargo.toml -p folio-core
 
-# Run Frontend pure logic tests
+# Frontend unit tests
 npm test
 
-# Benchmark indexing a real folder of photos/videos
+# Benchmark indexing + background thumbnail pool + incremental rescan on a real folder
 cargo run --release --manifest-path src-tauri/Cargo.toml -p folio-core --bin folio-scan-bench -- /path/to/your/photos
 ```
 
-See `BENCHMARK_5000.log` for a real recorded indexing run across 5,020 genuine media files with ExifTool metadata, hierarchical tags, ratings, and named MWG-RS + Microsoft Photo face regions, and see `THIRD_PARTY.md` for full license attributions.
+See `BENCHMARK_5000.log` for a recorded benchmark across 5,000+ real mixed files (including first scan time, CPU-1 thumbnail pool time, incremental rescan time, DB size, thumbnail cache size, and HEIC count), and `THIRD_PARTY.md` for complete license attributions.

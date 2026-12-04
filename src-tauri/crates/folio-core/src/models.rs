@@ -97,7 +97,12 @@ pub struct MediaItem {
     pub height: i64,
     pub duration_sec: Option<f64>,
     pub orientation: i64,
+    pub video_rotation: i64,
+    pub video_codec: Option<String>,
+    pub is_hdr: bool,
     pub taken_at: String,
+    pub taken_at_utc: Option<String>,
+    pub taken_tz_offset: Option<String>,
     pub camera_make: Option<String>,
     pub camera_model: Option<String>,
     pub lens_model: Option<String>,
@@ -110,8 +115,16 @@ pub struct MediaItem {
     pub location_name: Option<String>,
     pub rating: i64,
     pub is_offline: bool,
+    pub is_missing: bool,
+    pub thumb_ready: bool,
+    pub is_live_photo: bool,
+    pub is_motion_photo: bool,
     pub thumb_url: String,
+    pub preview_url: String,
+    pub full_preview_url: String,
     pub media_url: String,
+    pub h264_url: String,
+    pub motion_url: Option<String>,
     pub tags: Vec<MediaTagRef>,
     pub faces: Vec<FaceRegion>,
 }
@@ -133,11 +146,15 @@ pub struct MediaFilter {
     #[serde(default = "default_all")]
     pub gps: String,
     #[serde(default)]
+    pub missing_only: bool,
+    #[serde(default)]
     pub date_from: String,
     #[serde(default)]
     pub date_to: String,
     #[serde(default = "default_sort")]
     pub sort_by: String,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
 }
 
 fn default_all() -> String {
@@ -153,6 +170,7 @@ fn default_sort() -> String {
 pub struct MediaQueryResult {
     pub items: Vec<MediaItem>,
     pub total: usize,
+    pub offset: usize,
     pub query_ms: u64,
 }
 
@@ -163,8 +181,11 @@ pub struct RescanResult {
     pub updated: usize,
     pub moved: usize,
     pub offline: usize,
+    pub missing: usize,
     pub deleted: usize,
     pub unchanged: usize,
+    pub live_photos_paired: usize,
+    pub motion_photos_detected: usize,
     pub imported_tags: usize,
     pub imported_ratings: usize,
     pub imported_faces: usize,
@@ -189,6 +210,19 @@ pub struct ScanProgress {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThumbProgress {
+    pub completed: usize,
+    pub total: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub media_id: Option<i64>,
+    pub thumb_url: Option<String>,
+    pub preview_url: Option<String>,
+    pub done: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecentScanEntry {
     pub id: i64,
     pub root_label: String,
@@ -209,10 +243,15 @@ pub struct LibraryStats {
     pub has_gps_count: i64,
     pub no_gps_count: i64,
     pub offline_count: i64,
+    pub missing_count: i64,
+    pub live_photos_count: i64,
+    pub motion_photos_count: i64,
+    pub pending_thumbs_count: i64,
     pub pending_faces_count: i64,
     pub people_count: i64,
     pub tags_count: i64,
     pub cached_tiles_count: usize,
+    pub thumb_cache_kb: u64,
     pub db_size_kb: u64,
 }
 
@@ -228,6 +267,8 @@ pub struct BootstrapResponse {
     pub stats: LibraryStats,
     pub exiftool_available: bool,
     pub exiftool_path: Option<String>,
+    pub ffmpeg_available: bool,
+    pub ffmpeg_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

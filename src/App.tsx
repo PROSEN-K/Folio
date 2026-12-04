@@ -11,6 +11,7 @@ import {
   removeTagFromMedia,
   setMediaRating,
   subscribeScanEvents,
+  subscribeThumbProgress,
   triggerRescan,
   type BootstrapResponse,
 } from './api';
@@ -35,7 +36,10 @@ import type {
   RescanResult,
   ScanProgress,
   TagNode,
+  ThumbProgress,
 } from './types';
+
+const PAGE_SIZE = 240;
 
 const DEFAULT_FILTER: MediaFilter = {
   q: '',
@@ -46,6 +50,7 @@ const DEFAULT_FILTER: MediaFilter = {
   mediaType: 'all',
   format: 'all',
   gps: 'all',
+  missingOnly: false,
   dateFrom: '',
   dateTo: '',
   sortBy: 'taken_desc',
@@ -79,7 +84,15 @@ export default function App() {
   const [screen, setScreen] = useState<ActiveScreen>('library');
   const [bootstrap, setBootstrap] = useState<BootstrapResponse | null>(null);
   const [filter, setFilter] = useState<MediaFilter>(DEFAULT_FILTER);
-  const [media, setMedia] = useState<MediaItem[]>([]);
+
+  // SQLite-paged library grid store (never loads all 50k rows into React state at once)
+  const [mediaByIndex, setMediaByIndex] = useState<Map<number, MediaItem>>(new Map());
+  const [totalMediaCount, setTotalMediaCount] = useState(0);
+  const loadedPagesRef = useRef<Set<number>>(new Set());
+  const inFlightPagesRef = useRef<Set<number>>(new Set());
+  const queryVersionRef = useRef(0);
+  const activeFilterRef = useRef<MediaFilter>(DEFAULT_FILTER);
+
   const [mapMedia, setMapMedia] = useState<MediaItem[]>([]);
   const [queryMs, setQueryMs] = useState(0);
   const [loadingMedia, setLoadingMedia] = useState(true);
@@ -101,9 +114,10 @@ export default function App() {
   const [gpsAssignIds, setGpsAssignIds] = useState<number[] | null>(null);
   const [copiedGpsSource, setCopiedGpsSource] = useState<MediaItem | null>(null);
 
-  // Background scan & progress state
+  // Background scan & thumbnail pool progress state
   const [rescanning, setRescanning] = useState(false);
   const [scanProgress, setScanProgress] = useState<ScanProgress | null>(null);
+  const [thumbProgress, setThumbProgress] = useState<ThumbProgress | null>(null);
   const [lastRescan, setLastRescan] = useState<RescanResult | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
@@ -119,19 +133,78 @@ export default function App() {
     setBootstrap(data);
   }, []);
 
-  const loadMedia = useCallback(async (activeFilter: MediaFilter) => {
+  const loadFirstPage = useCallback(async (activeFilter: MediaFilter) => {
+    const version = ++queryVersionRef.current;
+    activeFilterRef.current = activeFilter;
+    loadedPagesRef.current = new Set();
+    inFlightPagesRef.current = new Set([0]);
     setLoadingMedia(true);
     try {
-      const res = await fetchMedia(activeFilter);
-      setMedia(res.items);
+      const res = await fetchMedia({ ...activeFilter, limit: PAGE_SIZE, offset: 0 });
+      if (queryVersionRef.current !== version) return;
+      const nextMap = new Map<number, MediaItem>();
+      res.items.forEach((item, i) => {
+        nextMap.set(res.offset + i, item);
+      });
+      loadedPagesRef.current.add(0);
+      setMediaByIndex(nextMap);
+      setTotalMediaCount(res.total);
       setQueryMs(res.queryMs);
     } finally {
-      setLoadingMedia(false);
+      inFlightPagesRef.current.delete(0);
+      if (queryVersionRef.current === version) {
+        setLoadingMedia(false);
+      }
     }
   }, []);
 
+  const loadPage = useCallback(async (pageIndex: number) => {
+    if (pageIndex < 0) return;
+    if (loadedPagesRef.current.has(pageIndex) || inFlightPagesRef.current.has(pageIndex)) {
+      return;
+    }
+    const version = queryVersionRef.current;
+    const activeFilter = activeFilterRef.current;
+    inFlightPagesRef.current.add(pageIndex);
+    try {
+      const res = await fetchMedia({
+        ...activeFilter,
+        limit: PAGE_SIZE,
+        offset: pageIndex * PAGE_SIZE,
+      });
+      if (queryVersionRef.current !== version) return;
+      loadedPagesRef.current.add(pageIndex);
+      setMediaByIndex((prev) => {
+        const next = new Map(prev);
+        res.items.forEach((item, i) => {
+          next.set(res.offset + i, item);
+        });
+        return next;
+      });
+      setTotalMediaCount(res.total);
+    } finally {
+      inFlightPagesRef.current.delete(pageIndex);
+    }
+  }, []);
+
+  const handleVisibleRangeChange = useCallback(
+    (startIndex: number, endIndex: number) => {
+      if (totalMediaCount <= 0) return;
+      const maxPage = Math.floor(Math.max(0, totalMediaCount - 1) / PAGE_SIZE);
+      const startPage = Math.max(0, Math.floor(startIndex / PAGE_SIZE));
+      // 1-page lookahead for smooth 50k scrolling
+      const endPage = Math.min(maxPage, Math.floor(endIndex / PAGE_SIZE) + 1);
+      for (let p = startPage; p <= endPage; p++) {
+        if (!loadedPagesRef.current.has(p) && !inFlightPagesRef.current.has(p)) {
+          loadPage(p);
+        }
+      }
+    },
+    [totalMediaCount, loadPage]
+  );
+
   const loadMapMedia = useCallback(async () => {
-    const res = await fetchMedia(DEFAULT_FILTER, true);
+    const res = await fetchMedia({ ...DEFAULT_FILTER, gps: 'has_gps' }, true);
     setMapMedia(res.items);
   }, []);
 
@@ -141,10 +214,10 @@ export default function App() {
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      loadMedia(filter);
+      loadFirstPage(filter);
     }, filter.q ? 140 : 0);
     return () => window.clearTimeout(timer);
-  }, [filter, loadMedia]);
+  }, [filter, loadFirstPage]);
 
   useEffect(() => {
     if (screen === 'map' || gpsAssignIds !== null) {
@@ -155,10 +228,10 @@ export default function App() {
   const refreshAll = useCallback(async () => {
     await Promise.all([
       loadBootstrap(),
-      loadMedia(filter),
+      loadFirstPage(filter),
       screen === 'map' ? loadMapMedia() : Promise.resolve(),
     ]);
-  }, [loadBootstrap, loadMedia, loadMapMedia, filter, screen]);
+  }, [loadBootstrap, loadFirstPage, loadMapMedia, filter, screen]);
 
   // Listen to Rust background scanner progress & completion events
   useEffect(() => {
@@ -182,9 +255,72 @@ export default function App() {
     };
   }, [refreshAll]);
 
+  // Listen to Rust background thumbnail worker pool events — flip placeholders live
+  useEffect(() => {
+    let cleanup: (() => void) | undefined;
+    subscribeThumbProgress((tp) => {
+      if (tp.done) {
+        setThumbProgress(null);
+        loadBootstrap();
+        return;
+      }
+      setThumbProgress(tp);
+      if (tp.mediaId !== null && tp.thumbUrl) {
+        const mediaId = tp.mediaId;
+        const thumbUrl = tp.thumbUrl;
+        const previewUrl = tp.previewUrl;
+        setMediaByIndex((prev) => {
+          let matchedKey: number | null = null;
+          for (const [k, v] of prev.entries()) {
+            if (v.id === mediaId) {
+              matchedKey = k;
+              break;
+            }
+          }
+          if (matchedKey === null) return prev;
+          const next = new Map(prev);
+          const existing = next.get(matchedKey)!;
+          next.set(matchedKey, {
+            ...existing,
+            thumb_ready: true,
+            thumb_url: thumbUrl,
+            preview_url: previewUrl || existing.preview_url,
+          });
+          return next;
+        });
+        setViewerState((prev) => {
+          if (!prev) return null;
+          const idx = prev.items.findIndex((m) => m.id === mediaId);
+          if (idx === -1) return prev;
+          const updated = prev.items.slice();
+          updated[idx] = {
+            ...updated[idx],
+            thumb_ready: true,
+            thumb_url: thumbUrl,
+            preview_url: previewUrl || updated[idx].preview_url,
+          };
+          return { ...prev, items: updated };
+        });
+      }
+    }).then((fn) => {
+      cleanup = fn;
+    });
+    return () => {
+      cleanup?.();
+    };
+  }, [loadBootstrap]);
+
+  const loadedMediaList = useMemo(() => {
+    const entries = Array.from(mediaByIndex.entries()).sort((a, b) => a[0] - b[0]);
+    return entries.map(([, item]) => item);
+  }, [mediaByIndex]);
+
   const allTagsFlat = useMemo(() => flattenTags(bootstrap?.tags ?? []), [bootstrap?.tags]);
 
   const activeContextLabel = useMemo(() => {
+    if (filter.missingOnly) {
+      return 'Missing Files';
+    }
     if (filter.personId !== null) {
       const p = bootstrap?.people.find((x) => x.id === filter.personId);
       return p ? `Person: ${p.name}` : null;
@@ -197,7 +333,7 @@ export default function App() {
       return findFolderName(bootstrap?.folders ?? [], filter.folderId);
     }
     return null;
-  }, [filter.personId, filter.tagId, filter.folderId, bootstrap, allTagsFlat]);
+  }, [filter.missingOnly, filter.personId, filter.tagId, filter.folderId, bootstrap, allTagsFlat]);
 
   const handleToggleSelect = useCallback(
     (id: number, index: number, shiftKey: boolean) => {
@@ -207,7 +343,8 @@ export default function App() {
           const lo = Math.min(lastClickedIdxRef.current, index);
           const hi = Math.max(lastClickedIdxRef.current, index);
           for (let i = lo; i <= hi; i++) {
-            if (media[i]) next.add(media[i].id);
+            const item = mediaByIndex.get(i);
+            if (item) next.add(item.id);
           }
         } else {
           if (next.has(id)) next.delete(id);
@@ -217,7 +354,21 @@ export default function App() {
         return next;
       });
     },
-    [media]
+    [mediaByIndex]
+  );
+
+  const handleOpenGridItem = useCallback(
+    (gridIndex: number) => {
+      const clicked = mediaByIndex.get(gridIndex);
+      if (!clicked) return;
+      const orderedEntries = Array.from(mediaByIndex.entries()).sort((a, b) => a[0] - b[0]);
+      const items = orderedEntries.map(([, item]) => item);
+      const pos = orderedEntries.findIndex(([idx]) => idx === gridIndex);
+      if (pos >= 0) {
+        setViewerState({ items, index: pos });
+      }
+    },
+    [mediaByIndex]
   );
 
   const handleRescan = async (rootId?: number) => {
@@ -229,8 +380,13 @@ export default function App() {
     try {
       const res = await triggerRescan(rootId);
       setLastRescan(res);
+      const extras: string[] = [];
+      if (res.missing > 0) extras.push(`${res.missing} missing`);
+      if (res.livePhotosPaired > 0) extras.push(`${res.livePhotosPaired} Live`);
+      if (res.motionPhotosDetected > 0) extras.push(`${res.motionPhotosDetected} Motion`);
+      const extraText = extras.length > 0 ? `, ${extras.join(', ')}` : '';
       showToast(
-        `Scan finished in ${(res.durationMs / 1000).toFixed(2)}s · +${res.added} added, ${res.moved} moved, ${res.offline} offline, ${res.unchanged} unchanged`
+        `Scan finished in ${(res.durationMs / 1000).toFixed(2)}s · +${res.added} added, ${res.moved} moved, ${res.offline} offline${extraText}, ${res.unchanged} unchanged`
       );
       await refreshAll();
     } catch (err: any) {
@@ -260,14 +416,21 @@ export default function App() {
 
   const handleRate = async (mediaIds: number[], rating: number) => {
     await setMediaRating(mediaIds, rating);
-    setMedia((prev) =>
-      prev.map((m) => (mediaIds.includes(m.id) ? { ...m, rating } : m))
-    );
+    const idSet = new Set(mediaIds);
+    setMediaByIndex((prev) => {
+      const next = new Map(prev);
+      for (const [k, m] of next.entries()) {
+        if (idSet.has(m.id)) {
+          next.set(k, { ...m, rating });
+        }
+      }
+      return next;
+    });
     setViewerState((prev) =>
       prev
         ? {
             ...prev,
-            items: prev.items.map((m) => (mediaIds.includes(m.id) ? { ...m, rating } : m)),
+            items: prev.items.map((m) => (idSet.has(m.id) ? { ...m, rating } : m)),
           }
         : null
     );
@@ -311,17 +474,25 @@ export default function App() {
     [activeContextLabel, showToast]
   );
 
-  const handlePrimarySlideshowClick = () => {
+  const handlePrimarySlideshowClick = async () => {
     if (selectedIds.size > 0) {
-      const selectedItems = media.filter((m) => selectedIds.has(m.id));
+      const selectedItems = loadedMediaList.filter((m) => selectedIds.has(m.id));
       startSlideshow(selectedItems, 0, `${selectedItems.length} Selected`);
-    } else {
-      startSlideshow(media, 0, activeContextLabel || 'Library');
+      return;
     }
+    if (totalMediaCount > loadedMediaList.length && isTauriRuntime()) {
+      const res = await fetchMedia(
+        { ...filter, limit: Math.min(totalMediaCount, 5000), offset: 0 },
+        true
+      );
+      startSlideshow(res.items, 0, activeContextLabel || 'Library');
+      return;
+    }
+    startSlideshow(loadedMediaList, 0, activeContextLabel || 'Library');
   };
 
   const handlePersonSlideshow = async (person: PersonItem) => {
-    const res = await fetchMedia({ ...DEFAULT_FILTER, personId: person.id });
+    const res = await fetchMedia({ ...DEFAULT_FILTER, personId: person.id }, true);
     startSlideshow(res.items, 0, person.name);
   };
 
@@ -424,6 +595,36 @@ export default function App() {
         </div>
       )}
 
+      {/* Background Thumbnail Pool Progress Bar */}
+      {!scanProgress && thumbProgress && !thumbProgress.done && thumbProgress.total > 0 && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="shrink-0 border-b border-[#242830] bg-[#14171D] px-5 py-1.5"
+        >
+          <div className="flex items-center justify-between gap-4 text-[11px]">
+            <span className="text-[#A1A7B3]">
+              Generating cached thumbnails in background (256px + 1024px)
+            </span>
+            <span className="shrink-0 font-mono tabular-nums text-[#E5A93B]">
+              {thumbProgress.completed.toLocaleString()} / {thumbProgress.total.toLocaleString()} (
+              {Math.min(100, Math.round((thumbProgress.completed / thumbProgress.total) * 100))}%)
+            </span>
+          </div>
+          <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-[#242830]">
+            <div
+              className="h-full bg-[#E5A93B]/80 transition-[width] duration-150"
+              style={{
+                width: `${Math.min(
+                  100,
+                  Math.round((thumbProgress.completed / thumbProgress.total) * 100)
+                )}%`,
+              }}
+            />
+          </div>
+        </div>
+      )}
+
       {/* Main Workspace */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {screen === 'library' && (
@@ -435,7 +636,7 @@ export default function App() {
             rescanning={rescanning}
             onSelectFolder={(folderId) => {
               setSelectedIds(new Set());
-              setFilter((prev) => ({ ...prev, folderId, personId: null }));
+              setFilter((prev) => ({ ...prev, folderId, personId: null, missingOnly: false }));
             }}
             onSelectTag={(tagId) => {
               setSelectedIds(new Set());
@@ -456,7 +657,7 @@ export default function App() {
             <>
               <FilterBar
                 filter={filter}
-                totalCount={media.length}
+                totalCount={totalMediaCount}
                 queryMs={queryMs}
                 thumbSize={thumbSize}
                 activeContextLabel={activeContextLabel}
@@ -473,7 +674,7 @@ export default function App() {
 
               <BulkActionBar
                 selectedCount={selectedIds.size}
-                totalCount={media.length}
+                totalCount={totalMediaCount}
                 allTagsFlat={allTagsFlat}
                 copiedGpsSource={copiedGpsSource}
                 onBulkRate={(r) => handleRate(Array.from(selectedIds), r)}
@@ -481,20 +682,22 @@ export default function App() {
                 onOpenAssignGps={() => setGpsAssignIds(Array.from(selectedIds))}
                 onPasteCopiedGps={handlePasteCopiedGps}
                 onStartSlideshow={() => {
-                  const sel = media.filter((m) => selectedIds.has(m.id));
+                  const sel = loadedMediaList.filter((m) => selectedIds.has(m.id));
                   startSlideshow(sel, 0, `${sel.length} Selected`);
                 }}
-                onSelectAll={() => setSelectedIds(new Set(media.map((m) => m.id)))}
+                onSelectAll={() => setSelectedIds(new Set(loadedMediaList.map((m) => m.id)))}
                 onClearSelection={() => setSelectedIds(new Set())}
               />
 
               <VirtualMediaGrid
-                items={media}
+                itemsByIndex={mediaByIndex}
+                totalCount={totalMediaCount}
                 totalLibraryCount={bootstrap?.stats.totalMedia ?? 0}
                 thumbSize={thumbSize}
                 selectedIds={selectedIds}
                 loading={loadingMedia}
-                onOpenItem={(idx) => setViewerState({ items: media, index: idx })}
+                onVisibleRangeChange={handleVisibleRangeChange}
+                onOpenItem={handleOpenGridItem}
                 onToggleSelect={handleToggleSelect}
                 onClearFilters={() => {
                   setSelectedIds(new Set());
@@ -512,7 +715,7 @@ export default function App() {
               onOpenViewer={(itemsList, idx) => setViewerState({ items: itemsList, index: idx })}
               onStartSlideshow={(itemsList) => startSlideshow(itemsList, 0, 'Map Cluster')}
               onGpsUpdated={async () => {
-                await Promise.all([loadBootstrap(), loadMapMedia(), loadMedia(filter)]);
+                await Promise.all([loadBootstrap(), loadMapMedia(), loadFirstPage(filter)]);
               }}
             />
           )}
@@ -625,6 +828,8 @@ export default function App() {
           lastRescan={lastRescan}
           exiftoolAvailable={bootstrap?.exiftoolAvailable ?? false}
           exiftoolPath={bootstrap?.exiftoolPath ?? null}
+          ffmpegAvailable={bootstrap?.ffmpegAvailable ?? false}
+          ffmpegPath={bootstrap?.ffmpegPath ?? null}
           onRescan={() => handleRescan()}
           onRefresh={refreshAll}
           onClose={() => setShowLibraryModal(false)}

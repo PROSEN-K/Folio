@@ -1,5 +1,6 @@
 use crate::exiftool::resolve_exiftool_path;
 use crate::models::*;
+use crate::thumbs::{directory_size_kb, resolve_ffmpeg_path};
 use crate::tiles::count_cached_tiles;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
@@ -16,6 +17,22 @@ pub enum DbError {
     Io(#[from] std::io::Error),
     #[error("{0}")]
     Validation(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct MediaRenderInfo {
+    pub id: i64,
+    pub content_hash: String,
+    pub source_file: PathBuf,
+    pub format: String,
+    pub media_type: String,
+    pub orientation: i64,
+    pub is_hdr: bool,
+    pub is_offline: bool,
+    pub is_missing: bool,
+    pub thumb_file: String,
+    pub live_video_path: Option<PathBuf>,
+    pub motion_photo_offset: Option<u64>,
 }
 
 pub const SCHEMA_SQL: &str = r#"-- Folio Local SQLite Schema (WAL mode, zero sidecars, strictly read-only media files)
@@ -47,7 +64,7 @@ CREATE TABLE IF NOT EXISTS media (
   folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
   rel_path TEXT NOT NULL,
   filename TEXT NOT NULL,
-  format TEXT NOT NULL CHECK(format IN ('JPG', 'HEIC', 'MP4')),
+  format TEXT NOT NULL CHECK(format IN ('JPG', 'HEIC', 'PNG', 'MP4', 'MOV')),
   media_type TEXT NOT NULL CHECK(media_type IN ('photo', 'video')),
   file_size INTEGER NOT NULL DEFAULT 0,
   mtime_ms INTEGER NOT NULL DEFAULT 0,
@@ -55,7 +72,12 @@ CREATE TABLE IF NOT EXISTS media (
   height INTEGER NOT NULL DEFAULT 0,
   duration_sec REAL,
   orientation INTEGER NOT NULL DEFAULT 1,
+  video_rotation INTEGER NOT NULL DEFAULT 0,
+  video_codec TEXT,
+  is_hdr INTEGER NOT NULL DEFAULT 0,
   taken_at TEXT NOT NULL,
+  taken_at_utc TEXT,
+  taken_tz_offset TEXT,
   camera_make TEXT,
   camera_model TEXT,
   lens_model TEXT,
@@ -70,6 +92,11 @@ CREATE TABLE IF NOT EXISTS media (
   is_missing INTEGER NOT NULL DEFAULT 0,
   is_offline INTEGER NOT NULL DEFAULT 0,
   thumb_file TEXT NOT NULL DEFAULT '',
+  thumb_ready INTEGER NOT NULL DEFAULT 0,
+  content_identifier TEXT,
+  live_video_path TEXT,
+  is_live_companion INTEGER NOT NULL DEFAULT 0,
+  motion_photo_offset INTEGER,
   source_file TEXT NOT NULL,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -131,6 +158,10 @@ CREATE INDEX IF NOT EXISTS idx_media_hash ON media(content_hash);
 CREATE INDEX IF NOT EXISTS idx_media_source ON media(source_file);
 CREATE INDEX IF NOT EXISTS idx_media_rating ON media(rating);
 CREATE INDEX IF NOT EXISTS idx_media_offline ON media(is_offline);
+CREATE INDEX IF NOT EXISTS idx_media_missing ON media(is_missing);
+CREATE INDEX IF NOT EXISTS idx_media_thumb_ready ON media(thumb_ready);
+CREATE INDEX IF NOT EXISTS idx_media_content_id ON media(content_identifier);
+CREATE INDEX IF NOT EXISTS idx_media_live_comp ON media(is_live_companion);
 CREATE INDEX IF NOT EXISTS idx_media_type_fmt ON media(media_type, format);
 CREATE INDEX IF NOT EXISTS idx_media_gps ON media(lat, lon) WHERE lat IS NOT NULL AND lon IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_media_tags_tag ON media_tags(tag_id, media_id);
@@ -141,31 +172,72 @@ CREATE INDEX IF NOT EXISTS idx_faces_status ON face_regions(status, confidence D
 
 pub struct FolioDb {
     pub db_path: PathBuf,
-    pub thumb_dir: PathBuf,
+    pub cache_dir: PathBuf,
+    pub thumb_256_dir: PathBuf,
+    pub thumb_1024_dir: PathBuf,
+    pub preview_2560_dir: PathBuf,
+    pub video_cache_dir: PathBuf,
+    pub motion_cache_dir: PathBuf,
     pub tile_dir: PathBuf,
     pub exiftool_override: Option<PathBuf>,
+    pub ffmpeg_override: Option<PathBuf>,
 }
 
+const MEDIA_SELECT_COLS: &str = "SELECT
+    m.id, m.content_hash, m.folder_id, f.rel_path, wr.label, m.rel_path, m.source_file,
+    m.filename, m.format, m.media_type, m.file_size, m.width, m.height, m.duration_sec,
+    m.orientation, m.video_rotation, m.video_codec, m.is_hdr,
+    m.taken_at, m.taken_at_utc, m.taken_tz_offset,
+    m.camera_make, m.camera_model, m.lens_model,
+    m.focal_length, m.aperture, m.shutter_speed, m.iso,
+    m.lat, m.lon, m.location_name,
+    m.rating, m.is_offline, m.is_missing, m.thumb_file, m.thumb_ready,
+    m.live_video_path, m.motion_photo_offset";
+
 impl FolioDb {
-    pub fn new(data_dir: PathBuf, cache_dir: PathBuf, exiftool_override: Option<PathBuf>) -> Result<Self, DbError> {
+    /// Initialize Folio's SQLite database and hash-keyed caches inside `data_dir`.
+    pub fn new(
+        data_dir: PathBuf,
+        exiftool_override: Option<PathBuf>,
+        ffmpeg_override: Option<PathBuf>,
+    ) -> Result<Self, DbError> {
         fs::create_dir_all(&data_dir)?;
-        let thumb_dir = cache_dir.join("thumbs");
+        let cache_dir = data_dir.join("cache");
+        let thumb_256_dir = cache_dir.join("thumbs_256");
+        let thumb_1024_dir = cache_dir.join("thumbs_1024");
+        let preview_2560_dir = cache_dir.join("previews_2560");
+        let video_cache_dir = cache_dir.join("videos_h264");
+        let motion_cache_dir = cache_dir.join("motion");
         let tile_dir = cache_dir.join("tiles");
-        fs::create_dir_all(&thumb_dir)?;
-        fs::create_dir_all(&tile_dir)?;
+
+        for dir in [
+            &cache_dir,
+            &thumb_256_dir,
+            &thumb_1024_dir,
+            &preview_2560_dir,
+            &video_cache_dir,
+            &motion_cache_dir,
+            &tile_dir,
+        ] {
+            fs::create_dir_all(dir)?;
+        }
 
         let db_path = data_dir.join("folio.db");
         let this = Self {
             db_path,
-            thumb_dir,
+            cache_dir,
+            thumb_256_dir,
+            thumb_1024_dir,
+            preview_2560_dir,
+            video_cache_dir,
+            motion_cache_dir,
             tile_dir,
             exiftool_override,
+            ffmpeg_override,
         };
         let conn = this.connect()?;
         conn.execute_batch(SCHEMA_SQL)?;
-        // Safe migrations if opening an older schema without is_offline
-        let _ = conn.execute("ALTER TABLE watched_roots ADD COLUMN is_offline INTEGER NOT NULL DEFAULT 0", []);
-        let _ = conn.execute("ALTER TABLE media ADD COLUMN is_offline INTEGER NOT NULL DEFAULT 0", []);
+        apply_migrations(&conn);
         Ok(this)
     }
 
@@ -178,11 +250,27 @@ impl FolioDb {
         Ok(conn)
     }
 
-    pub fn media_thumb_url(thumb_file: &str) -> String {
+    pub fn media_thumb_256_url(thumb_file: &str) -> String {
         if thumb_file.is_empty() {
             String::new()
         } else {
-            format!("folio://localhost/thumb/{}", thumb_file)
+            format!("folio://localhost/thumb256/{}", thumb_file)
+        }
+    }
+
+    pub fn media_thumb_1024_url(thumb_file: &str) -> String {
+        if thumb_file.is_empty() {
+            String::new()
+        } else {
+            format!("folio://localhost/thumb1024/{}", thumb_file)
+        }
+    }
+
+    pub fn media_full_preview_url(media_id: i64, format: &str, media_type: &str) -> String {
+        if media_type == "photo" && format.eq_ignore_ascii_case("HEIC") {
+            format!("folio://localhost/preview/{}", media_id)
+        } else {
+            format!("folio://localhost/media/{}", media_id)
         }
     }
 
@@ -190,12 +278,21 @@ impl FolioDb {
         format!("folio://localhost/media/{}", media_id)
     }
 
+    pub fn media_h264_url(media_id: i64) -> String {
+        format!("folio://localhost/video-h264/{}", media_id)
+    }
+
+    pub fn media_motion_url(media_id: i64) -> String {
+        format!("folio://localhost/motion/{}", media_id)
+    }
+
     pub fn bootstrap(&self) -> Result<BootstrapResponse, DbError> {
         let conn = self.connect()?;
 
         let mut stmt = conn.prepare(
             "SELECT wr.id, wr.path, wr.label, wr.is_offline, wr.created_at, wr.last_scanned_at,
-                    (SELECT COUNT(*) FROM media m JOIN folders f ON m.folder_id = f.id WHERE f.root_id = wr.id) as media_count
+                    (SELECT COUNT(*) FROM media m JOIN folders f ON m.folder_id = f.id
+                     WHERE f.root_id = wr.id AND m.is_live_companion = 0) as media_count
              FROM watched_roots wr
              ORDER BY wr.id ASC",
         )?;
@@ -213,24 +310,46 @@ impl FolioDb {
             })?
             .collect::<Result<_, _>>()?;
 
-        let (total_media, photos_count, videos_count, has_gps_count, no_gps_count, offline_count): (
-            i64,
-            i64,
-            i64,
-            i64,
-            i64,
-            i64,
-        ) = conn.query_row(
+        let (
+            total_media,
+            photos_count,
+            videos_count,
+            has_gps_count,
+            no_gps_count,
+            offline_count,
+            missing_count,
+            live_photos_count,
+            motion_photos_count,
+            pending_thumbs_count,
+        ): (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) = conn.query_row(
             "SELECT
                 COUNT(*),
                 COALESCE(SUM(CASE WHEN media_type = 'photo' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN media_type = 'video' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN lat IS NOT NULL AND lon IS NOT NULL THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN lat IS NULL OR lon IS NULL THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN is_offline = 1 THEN 1 ELSE 0 END), 0)
-             FROM media",
+                COALESCE(SUM(CASE WHEN is_offline = 1 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN is_missing = 1 AND is_offline = 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN live_video_path IS NOT NULL THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN motion_photo_offset IS NOT NULL THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN thumb_ready = 0 AND is_offline = 0 AND is_missing = 0 THEN 1 ELSE 0 END), 0)
+             FROM media
+             WHERE is_live_companion = 0",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                ))
+            },
         )?;
 
         let pending_faces_count: i64 = conn.query_row(
@@ -266,7 +385,11 @@ impl FolioDb {
             .collect::<Result<_, _>>()?;
 
         let db_size_kb = fs::metadata(&self.db_path).map(|m| m.len() / 1024).unwrap_or(0);
+        let thumb_cache_kb = directory_size_kb(&self.thumb_256_dir)
+            + directory_size_kb(&self.thumb_1024_dir)
+            + directory_size_kb(&self.preview_2560_dir);
         let exif_path = resolve_exiftool_path(self.exiftool_override.as_deref());
+        let ff_path = resolve_ffmpeg_path(self.ffmpeg_override.as_deref());
 
         Ok(BootstrapResponse {
             roots,
@@ -279,10 +402,15 @@ impl FolioDb {
                 has_gps_count,
                 no_gps_count,
                 offline_count,
+                missing_count,
+                live_photos_count,
+                motion_photos_count,
+                pending_thumbs_count,
                 pending_faces_count,
                 people_count: people.len() as i64,
                 tags_count,
                 cached_tiles_count: count_cached_tiles(&self.tile_dir),
+                thumb_cache_kb,
                 db_size_kb,
             },
             people,
@@ -290,6 +418,8 @@ impl FolioDb {
             schema_sql: SCHEMA_SQL.to_string(),
             exiftool_available: exif_path.is_some(),
             exiftool_path: exif_path.map(|p| p.to_string_lossy().to_string()),
+            ffmpeg_available: ff_path.is_some(),
+            ffmpeg_path: ff_path.map(|p| p.to_string_lossy().to_string()),
         })
     }
 
@@ -322,7 +452,6 @@ impl FolioDb {
             params![normalized, final_label, is_offline],
         )?;
         let id = conn.last_insert_rowid();
-        // Ensure root folder node exists immediately so it appears in sidebar
         conn.execute(
             "INSERT OR IGNORE INTO folders (root_id, rel_path, name, parent_id) VALUES (?1, '', ?2, NULL)",
             params![id, final_label],
@@ -345,7 +474,7 @@ impl FolioDb {
         Ok(())
     }
 
-    /// Explicit user action to delete offline/missing files from the database (never runs automatically).
+    /// Explicit user action to delete records belonging to offline drives (never runs automatically).
     pub fn purge_offline_media(&self, root_id: Option<i64>) -> Result<usize, DbError> {
         let conn = self.connect()?;
         let count = if let Some(rid) = root_id {
@@ -359,11 +488,32 @@ impl FolioDb {
         Ok(count)
     }
 
+    /// Explicit user action to forget files that disappeared from an ONLINE drive.
+    /// Never removes records from offline drives.
+    pub fn forget_missing_media(&self, root_id: Option<i64>) -> Result<usize, DbError> {
+        let conn = self.connect()?;
+        let count = if let Some(rid) = root_id {
+            conn.execute(
+                "DELETE FROM media
+                 WHERE is_missing = 1 AND is_offline = 0
+                   AND folder_id IN (SELECT id FROM folders WHERE root_id = ?1)",
+                params![rid],
+            )?
+        } else {
+            conn.execute(
+                "DELETE FROM media WHERE is_missing = 1 AND is_offline = 0",
+                [],
+            )?
+        };
+        Ok(count)
+    }
+
+    /// SQLite-paged media query (LIMIT/OFFSET) so the grid never loads 50k rows into memory at once.
     pub fn query_media(&self, filter: &MediaFilter, lite: bool) -> Result<MediaQueryResult, DbError> {
         let t0 = Instant::now();
         let conn = self.connect()?;
 
-        let mut clauses: Vec<String> = Vec::new();
+        let mut clauses: Vec<String> = vec!["m.is_live_companion = 0".to_string()];
         let mut values: Vec<rusqlite::types::Value> = Vec::new();
 
         if let Some(fid) = filter.folder_id {
@@ -408,7 +558,7 @@ impl FolioDb {
             values.push(rusqlite::types::Value::Text(filter.media_type.clone()));
         }
 
-        if filter.format == "JPG" || filter.format == "HEIC" || filter.format == "MP4" {
+        if matches!(filter.format.as_str(), "JPG" | "HEIC" | "PNG" | "MP4" | "MOV") {
             clauses.push("m.format = ?".to_string());
             values.push(rusqlite::types::Value::Text(filter.format.clone()));
         }
@@ -417,6 +567,10 @@ impl FolioDb {
             clauses.push("m.lat IS NOT NULL AND m.lon IS NOT NULL".to_string());
         } else if filter.gps == "no_gps" {
             clauses.push("(m.lat IS NULL OR m.lon IS NULL)".to_string());
+        }
+
+        if filter.missing_only {
+            clauses.push("(m.is_missing = 1 AND m.is_offline = 0)".to_string());
         }
 
         if !filter.date_from.trim().is_empty() {
@@ -438,11 +592,21 @@ impl FolioDb {
             }
         }
 
-        let where_sql = if clauses.is_empty() {
-            String::new()
-        } else {
-            format!("WHERE {}", clauses.join(" AND "))
-        };
+        let where_sql = format!("WHERE {}", clauses.join(" AND "));
+
+        // First query exact total matching rows (fast indexed COUNT in SQLite)
+        let count_sql = format!(
+            "SELECT COUNT(*) FROM media m
+             JOIN folders f ON m.folder_id = f.id
+             JOIN watched_roots wr ON f.root_id = wr.id
+             {}",
+            where_sql
+        );
+        let total: usize = conn.query_row(
+            &count_sql,
+            rusqlite::params_from_iter(values.iter()),
+            |r| Ok(r.get::<_, i64>(0)? as usize),
+        )?;
 
         let order_sql = match filter.sort_by.as_str() {
             "taken_asc" => "ORDER BY m.taken_at ASC, m.id ASC",
@@ -451,129 +615,53 @@ impl FolioDb {
             _ => "ORDER BY m.taken_at DESC, m.id DESC",
         };
 
+        let offset = filter.offset.unwrap_or(0);
+        let mut page_values = values;
+        let limit_sql = if let Some(lim) = filter.limit {
+            page_values.push(rusqlite::types::Value::Integer(lim as i64));
+            page_values.push(rusqlite::types::Value::Integer(offset as i64));
+            "LIMIT ? OFFSET ?"
+        } else {
+            ""
+        };
+
         let sql = format!(
-            "SELECT m.id, m.content_hash, m.folder_id, f.rel_path, wr.label, m.rel_path, m.source_file,
-                    m.filename, m.format, m.media_type, m.file_size, m.width, m.height, m.duration_sec,
-                    m.orientation, m.taken_at, m.camera_make, m.camera_model, m.lens_model,
-                    m.focal_length, m.aperture, m.shutter_speed, m.iso, m.lat, m.lon, m.location_name,
-                    m.rating, m.is_offline, m.thumb_file
+            "{}
              FROM media m
              JOIN folders f ON m.folder_id = f.id
              JOIN watched_roots wr ON f.root_id = wr.id
-             {} {}",
-            where_sql, order_sql
+             {} {} {}",
+            MEDIA_SELECT_COLS, where_sql, order_sql, limit_sql
         );
 
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |row| {
-            let id: i64 = row.get(0)?;
-            let folder_rel: String = row.get(3)?;
-            let root_label: String = row.get(4)?;
-            let thumb_file: String = row.get(28)?;
-            Ok(MediaItem {
-                id,
-                content_hash: row.get(1)?,
-                folder_id: row.get(2)?,
-                folder_path: if folder_rel.is_empty() { root_label.clone() } else { folder_rel },
-                root_label,
-                rel_path: row.get(5)?,
-                source_file: row.get(6)?,
-                filename: row.get(7)?,
-                format: row.get(8)?,
-                media_type: row.get(9)?,
-                file_size: row.get(10)?,
-                width: row.get(11)?,
-                height: row.get(12)?,
-                duration_sec: row.get(13)?,
-                orientation: row.get(14)?,
-                taken_at: row.get(15)?,
-                camera_make: row.get(16)?,
-                camera_model: row.get(17)?,
-                lens_model: row.get(18)?,
-                focal_length: row.get(19)?,
-                aperture: row.get(20)?,
-                shutter_speed: row.get(21)?,
-                iso: row.get(22)?,
-                lat: row.get(23)?,
-                lon: row.get(24)?,
-                location_name: row.get(25)?,
-                rating: row.get(26)?,
-                is_offline: row.get::<_, i64>(27)? != 0,
-                thumb_url: Self::media_thumb_url(&thumb_file),
-                media_url: Self::media_file_url(id),
-                tags: Vec::new(),
-                faces: Vec::new(),
-            })
-        })?;
-
+        let rows = stmt.query_map(rusqlite::params_from_iter(page_values.iter()), map_media_row)?;
         let mut items: Vec<MediaItem> = rows.collect::<Result<_, _>>()?;
+
         if !lite && items.len() <= 400 && !items.is_empty() {
             hydrate_tags_and_faces(&conn, &mut items)?;
         }
 
-        let total = items.len();
         Ok(MediaQueryResult {
             items,
             total,
+            offset,
             query_ms: t0.elapsed().as_millis() as u64,
         })
     }
 
     pub fn get_media_by_id(&self, media_id: i64) -> Result<Option<MediaItem>, DbError> {
         let conn = self.connect()?;
+        let sql = format!(
+            "{}
+             FROM media m
+             JOIN folders f ON m.folder_id = f.id
+             JOIN watched_roots wr ON f.root_id = wr.id
+             WHERE m.id = ?1",
+            MEDIA_SELECT_COLS
+        );
         let row = conn
-            .query_row(
-                "SELECT m.id, m.content_hash, m.folder_id, f.rel_path, wr.label, m.rel_path, m.source_file,
-                        m.filename, m.format, m.media_type, m.file_size, m.width, m.height, m.duration_sec,
-                        m.orientation, m.taken_at, m.camera_make, m.camera_model, m.lens_model,
-                        m.focal_length, m.aperture, m.shutter_speed, m.iso, m.lat, m.lon, m.location_name,
-                        m.rating, m.is_offline, m.thumb_file
-                 FROM media m
-                 JOIN folders f ON m.folder_id = f.id
-                 JOIN watched_roots wr ON f.root_id = wr.id
-                 WHERE m.id = ?1",
-                params![media_id],
-                |row| {
-                    let id: i64 = row.get(0)?;
-                    let folder_rel: String = row.get(3)?;
-                    let root_label: String = row.get(4)?;
-                    let thumb_file: String = row.get(28)?;
-                    Ok(MediaItem {
-                        id,
-                        content_hash: row.get(1)?,
-                        folder_id: row.get(2)?,
-                        folder_path: if folder_rel.is_empty() { root_label.clone() } else { folder_rel },
-                        root_label,
-                        rel_path: row.get(5)?,
-                        source_file: row.get(6)?,
-                        filename: row.get(7)?,
-                        format: row.get(8)?,
-                        media_type: row.get(9)?,
-                        file_size: row.get(10)?,
-                        width: row.get(11)?,
-                        height: row.get(12)?,
-                        duration_sec: row.get(13)?,
-                        orientation: row.get(14)?,
-                        taken_at: row.get(15)?,
-                        camera_make: row.get(16)?,
-                        camera_model: row.get(17)?,
-                        lens_model: row.get(18)?,
-                        focal_length: row.get(19)?,
-                        aperture: row.get(20)?,
-                        shutter_speed: row.get(21)?,
-                        iso: row.get(22)?,
-                        lat: row.get(23)?,
-                        lon: row.get(24)?,
-                        location_name: row.get(25)?,
-                        rating: row.get(26)?,
-                        is_offline: row.get::<_, i64>(27)? != 0,
-                        thumb_url: Self::media_thumb_url(&thumb_file),
-                        media_url: Self::media_file_url(id),
-                        tags: Vec::new(),
-                        faces: Vec::new(),
-                    })
-                },
-            )
+            .query_row(&sql, params![media_id], map_media_row)
             .optional()?;
 
         if let Some(item) = row {
@@ -584,13 +672,32 @@ impl FolioDb {
         Ok(None)
     }
 
-    pub fn get_media_source_path(&self, media_id: i64) -> Result<Option<(PathBuf, String)>, DbError> {
+    pub fn get_media_render_info(&self, media_id: i64) -> Result<Option<MediaRenderInfo>, DbError> {
         let conn = self.connect()?;
         let row = conn
             .query_row(
-                "SELECT source_file, media_type FROM media WHERE id = ?1",
+                "SELECT id, content_hash, source_file, format, media_type, orientation, is_hdr,
+                        is_offline, is_missing, thumb_file, live_video_path, motion_photo_offset
+                 FROM media WHERE id = ?1",
                 params![media_id],
-                |r| Ok((PathBuf::from(r.get::<_, String>(0)?), r.get::<_, String>(1)?)),
+                |r| {
+                    let live_path: Option<String> = r.get(10)?;
+                    let motion_off: Option<i64> = r.get(11)?;
+                    Ok(MediaRenderInfo {
+                        id: r.get(0)?,
+                        content_hash: r.get(1)?,
+                        source_file: PathBuf::from(r.get::<_, String>(2)?),
+                        format: r.get(3)?,
+                        media_type: r.get(4)?,
+                        orientation: r.get(5)?,
+                        is_hdr: r.get::<_, i64>(6)? != 0,
+                        is_offline: r.get::<_, i64>(7)? != 0,
+                        is_missing: r.get::<_, i64>(8)? != 0,
+                        thumb_file: r.get(9)?,
+                        live_video_path: live_path.map(PathBuf::from),
+                        motion_photo_offset: motion_off.and_then(|v| u64::try_from(v).ok()),
+                    })
+                },
             )
             .optional()?;
         Ok(row)
@@ -604,7 +711,8 @@ impl FolioDb {
         let tx = conn.transaction()?;
         let mut updated = 0;
         {
-            let mut stmt = tx.prepare("UPDATE media SET rating = ?1, updated_at = datetime('now') WHERE id = ?2")?;
+            let mut stmt =
+                tx.prepare("UPDATE media SET rating = ?1, updated_at = datetime('now') WHERE id = ?2")?;
             for id in media_ids {
                 updated += stmt.execute(params![rating, id])?;
             }
@@ -786,7 +894,7 @@ impl FolioDb {
                     h: r.get(11)?,
                     source: r.get(12)?,
                     media_filename: r.get(13)?,
-                    media_thumb_url: Some(Self::media_thumb_url(&thumb_file)),
+                    media_thumb_url: Some(Self::media_thumb_256_url(&thumb_file)),
                     media_url: Some(Self::media_file_url(media_id)),
                     media_taken_at: r.get(15)?,
                 })
@@ -870,6 +978,97 @@ impl FolioDb {
         tx.commit()?;
         Ok(())
     }
+}
+
+fn apply_migrations(conn: &Connection) {
+    let alters = [
+        "ALTER TABLE watched_roots ADD COLUMN is_offline INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE media ADD COLUMN is_offline INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE media ADD COLUMN video_rotation INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE media ADD COLUMN video_codec TEXT",
+        "ALTER TABLE media ADD COLUMN is_hdr INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE media ADD COLUMN taken_at_utc TEXT",
+        "ALTER TABLE media ADD COLUMN taken_tz_offset TEXT",
+        "ALTER TABLE media ADD COLUMN thumb_ready INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE media ADD COLUMN content_identifier TEXT",
+        "ALTER TABLE media ADD COLUMN live_video_path TEXT",
+        "ALTER TABLE media ADD COLUMN is_live_companion INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE media ADD COLUMN motion_photo_offset INTEGER",
+    ];
+    for stmt in alters {
+        let _ = conn.execute(stmt, []);
+    }
+}
+
+fn map_media_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaItem> {
+    let id: i64 = row.get(0)?;
+    let folder_rel: String = row.get(3)?;
+    let root_label: String = row.get(4)?;
+    let format: String = row.get(8)?;
+    let media_type: String = row.get(9)?;
+    let thumb_file: String = row.get(34)?;
+    let thumb_ready: bool = row.get::<_, i64>(35)? != 0;
+    let live_video_path: Option<String> = row.get(36)?;
+    let motion_photo_offset: Option<i64> = row.get(37)?;
+    let is_live_photo = live_video_path.is_some();
+    let is_motion_photo = motion_photo_offset.is_some();
+    let motion_url = if is_live_photo || is_motion_photo {
+        Some(FolioDb::media_motion_url(id))
+    } else {
+        None
+    };
+
+    Ok(MediaItem {
+        id,
+        content_hash: row.get(1)?,
+        folder_id: row.get(2)?,
+        folder_path: if folder_rel.is_empty() {
+            root_label.clone()
+        } else {
+            folder_rel
+        },
+        root_label,
+        rel_path: row.get(5)?,
+        source_file: row.get(6)?,
+        filename: row.get(7)?,
+        format: format.clone(),
+        media_type: media_type.clone(),
+        file_size: row.get(10)?,
+        width: row.get(11)?,
+        height: row.get(12)?,
+        duration_sec: row.get(13)?,
+        orientation: row.get(14)?,
+        video_rotation: row.get(15)?,
+        video_codec: row.get(16)?,
+        is_hdr: row.get::<_, i64>(17)? != 0,
+        taken_at: row.get(18)?,
+        taken_at_utc: row.get(19)?,
+        taken_tz_offset: row.get(20)?,
+        camera_make: row.get(21)?,
+        camera_model: row.get(22)?,
+        lens_model: row.get(23)?,
+        focal_length: row.get(24)?,
+        aperture: row.get(25)?,
+        shutter_speed: row.get(26)?,
+        iso: row.get(27)?,
+        lat: row.get(28)?,
+        lon: row.get(29)?,
+        location_name: row.get(30)?,
+        rating: row.get(31)?,
+        is_offline: row.get::<_, i64>(32)? != 0,
+        is_missing: row.get::<_, i64>(33)? != 0,
+        thumb_ready,
+        is_live_photo,
+        is_motion_photo,
+        thumb_url: FolioDb::media_thumb_256_url(&thumb_file),
+        preview_url: FolioDb::media_thumb_1024_url(&thumb_file),
+        full_preview_url: FolioDb::media_full_preview_url(id, &format, &media_type),
+        media_url: FolioDb::media_file_url(id),
+        h264_url: FolioDb::media_h264_url(id),
+        motion_url,
+        tags: Vec::new(),
+        faces: Vec::new(),
+    })
 }
 
 pub fn ensure_folder_hierarchy(conn: &Connection, root_id: i64, root_label: &str, rel_dir: &str) -> Result<i64, DbError> {
@@ -982,7 +1181,9 @@ fn get_descendant_folder_ids(conn: &Connection, folder_id: i64) -> Result<Vec<i6
          )
          SELECT id FROM sub",
     )?;
-    let rows = stmt.query_map(params![folder_id], |r| r.get(0))?.collect::<Result<Vec<i64>, _>>()?;
+    let rows = stmt
+        .query_map(params![folder_id], |r| r.get(0))?
+        .collect::<Result<Vec<i64>, _>>()?;
     Ok(rows)
 }
 
@@ -995,7 +1196,9 @@ fn get_descendant_tag_ids(conn: &Connection, tag_id: i64) -> Result<Vec<i64>, Db
          )
          SELECT id FROM sub",
     )?;
-    let rows = stmt.query_map(params![tag_id], |r| r.get(0))?.collect::<Result<Vec<i64>, _>>()?;
+    let rows = stmt
+        .query_map(params![tag_id], |r| r.get(0))?
+        .collect::<Result<Vec<i64>, _>>()?;
     Ok(rows)
 }
 
@@ -1007,7 +1210,8 @@ fn rebuild_tag_full_paths(conn: &mut Connection) -> Result<(), DbError> {
             .collect::<Result<Vec<_>, _>>()?;
         rows
     };
-    let by_id: HashMap<i64, (String, Option<i64>)> = all.iter().map(|(id, n, p)| (*id, (n.clone(), *p))).collect();
+    let by_id: HashMap<i64, (String, Option<i64>)> =
+        all.iter().map(|(id, n, p)| (*id, (n.clone(), *p))).collect();
     let tx = conn.transaction()?;
     {
         let mut upd = tx.prepare("UPDATE tags SET full_path = ?1 WHERE id = ?2")?;
@@ -1038,7 +1242,8 @@ fn rebuild_tag_full_paths(conn: &mut Connection) -> Result<(), DbError> {
 fn hydrate_tags_and_faces(conn: &Connection, items: &mut [MediaItem]) -> Result<(), DbError> {
     let ids: Vec<i64> = items.iter().map(|i| i.id).collect();
     let ph = vec!["?"; ids.len()].join(",");
-    let sql_vals: Vec<rusqlite::types::Value> = ids.iter().map(|id| rusqlite::types::Value::Integer(*id)).collect();
+    let sql_vals: Vec<rusqlite::types::Value> =
+        ids.iter().map(|id| rusqlite::types::Value::Integer(*id)).collect();
 
     let tag_sql = format!(
         "SELECT mt.media_id, t.id, t.name, t.full_path
@@ -1122,7 +1327,7 @@ fn hydrate_tags_and_faces(conn: &Connection, items: &mut [MediaItem]) -> Result<
 fn build_folder_tree(conn: &Connection) -> Result<Vec<FolderNode>, DbError> {
     let mut stmt = conn.prepare(
         "SELECT f.id, f.root_id, f.rel_path, f.name, f.parent_id, wr.is_offline,
-                (SELECT COUNT(*) FROM media m WHERE m.folder_id = f.id) as direct_count
+                (SELECT COUNT(*) FROM media m WHERE m.folder_id = f.id AND m.is_live_companion = 0) as direct_count
          FROM folders f
          JOIN watched_roots wr ON f.root_id = wr.id
          ORDER BY f.root_id ASC, f.rel_path ASC",
@@ -1161,9 +1366,7 @@ fn build_folder_tree(conn: &Connection) -> Result<Vec<FolderNode>, DbError> {
 }
 
 fn build_tag_tree(conn: &Connection) -> Result<Vec<TagNode>, DbError> {
-    let mut stmt = conn.prepare(
-        "SELECT id, name, parent_id, full_path FROM tags ORDER BY full_path ASC",
-    )?;
+    let mut stmt = conn.prepare("SELECT id, name, parent_id, full_path FROM tags ORDER BY full_path ASC")?;
     let flat: Vec<TagNode> = stmt
         .query_map([], |r| {
             Ok(TagNode {
@@ -1181,8 +1384,15 @@ fn build_tag_tree(conn: &Connection) -> Result<Vec<TagNode>, DbError> {
     for mut node in flat {
         let ids = get_descendant_tag_ids(conn, node.id)?;
         let ph = vec!["?"; ids.len()].join(",");
-        let vals: Vec<rusqlite::types::Value> = ids.into_iter().map(rusqlite::types::Value::Integer).collect();
-        let sql = format!("SELECT COUNT(DISTINCT media_id) FROM media_tags WHERE tag_id IN ({})", ph);
+        let vals: Vec<rusqlite::types::Value> =
+            ids.into_iter().map(rusqlite::types::Value::Integer).collect();
+        let sql = format!(
+            "SELECT COUNT(DISTINCT mt.media_id)
+             FROM media_tags mt
+             JOIN media m ON mt.media_id = m.id
+             WHERE mt.tag_id IN ({}) AND m.is_live_companion = 0",
+            ph
+        );
         node.media_count = conn.query_row(&sql, rusqlite::params_from_iter(vals.iter()), |r| r.get(0))?;
         children_map.entry(node.parent_id).or_default().push(node);
     }
@@ -1241,7 +1451,7 @@ fn build_people_list(conn: &Connection) -> Result<Vec<PersonItem>, DbError> {
             name,
             cover_face_id: face.as_ref().map(|f| f.0),
             cover_media_id: face.as_ref().map(|f| f.1),
-            cover_thumb_url: face.as_ref().map(|f| FolioDb::media_thumb_url(&f.3)),
+            cover_thumb_url: face.as_ref().map(|f| FolioDb::media_thumb_256_url(&f.3)),
             cover_box: face.map(|f| f.2),
             media_count,
         });

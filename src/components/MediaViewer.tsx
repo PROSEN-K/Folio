@@ -8,6 +8,7 @@ import {
   MapPin,
   Play,
   Plus,
+  Radio,
   ScanFace,
   Star,
   X,
@@ -94,10 +95,22 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
   const [showFaces, setShowFaces] = useState(true);
   const [addingTagId, setAddingTagId] = useState<string>('');
 
-  // Hydrate full metadata/tags/faces when opening (especially important in 50k lite benchmark mode)
+  // Playback & format fallback state (reset per item)
+  const [imgFallbackLevel, setImgFallbackLevel] = useState<0 | 1 | 2>(0);
+  const [useH264Fallback, setUseH264Fallback] = useState(false);
+  const [videoError, setVideoError] = useState(false);
+  const [playingMotion, setPlayingMotion] = useState(false);
+  const [motionUseH264, setMotionUseH264] = useState(false);
+
+  // Hydrate full metadata/tags/faces when opening
   useEffect(() => {
     if (!baseItem) return;
     setDetailedItem(baseItem);
+    setImgFallbackLevel(0);
+    setUseH264Fallback(false);
+    setVideoError(false);
+    setPlayingMotion(false);
+    setMotionUseH264(false);
     let cancelled = false;
     fetchMediaById(baseItem.id)
       .then((fresh) => {
@@ -140,6 +153,38 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
     (t) => !item.tags.some((assigned) => assigned.id === t.id)
   );
 
+  const isUnavailable = item.is_offline || item.is_missing;
+  const hasMotion = Boolean(
+    (item.is_live_photo || item.is_motion_photo) && item.motion_url && !isUnavailable
+  );
+
+  const cachedPreviewSrc = item.preview_url || item.thumb_url;
+  const photoSrc =
+    imgFallbackLevel === 0
+      ? item.full_preview_url || item.media_url
+      : imgFallbackLevel === 1
+        ? item.preview_url || item.thumb_url
+        : item.thumb_url;
+
+  const unavailableMessage = item.is_offline
+    ? item.media_type === 'video'
+      ? 'Drive offline — original video unavailable (showing cached 1024px poster frame; tags, ratings, and GPS stay editable)'
+      : 'Drive offline — showing cached 1024px preview (tags, ratings, faces, and GPS stay editable)'
+    : item.media_type === 'video'
+      ? 'File missing on disk — original video unavailable (showing cached poster frame)'
+      : 'File missing on disk — showing cached preview';
+
+  const fileTechTokens = [
+    item.format,
+    `${item.width}×${item.height}`,
+    formatFileSize(item.file_size),
+    item.duration_sec ? formatDuration(item.duration_sec) : null,
+    item.video_codec ? item.video_codec.toUpperCase() : null,
+    item.is_hdr ? 'HDR' : null,
+    item.is_live_photo ? 'Live Photo' : null,
+    item.is_motion_photo && !item.is_live_photo ? 'Motion Photo' : null,
+  ].filter(Boolean);
+
   return (
     <div
       role="dialog"
@@ -155,9 +200,35 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
           <span className="font-mono text-[12px] tabular-nums text-[#8B93A3]">
             {currentIndex + 1} / {items.length.toLocaleString()}
           </span>
+          {item.is_offline && (
+            <span className="rounded bg-[#2B2415] px-1.5 py-0.5 font-mono text-[10px] text-[#E5A93B]">
+              Offline
+            </span>
+          )}
+          {item.is_missing && !item.is_offline && (
+            <span className="rounded bg-[#450A0A] px-1.5 py-0.5 font-mono text-[10px] text-[#FCA5A5]">
+              Missing
+            </span>
+          )}
         </div>
 
         <div className="flex items-center gap-2">
+          {hasMotion && (
+            <button
+              type="button"
+              onClick={() => setPlayingMotion((v) => !v)}
+              onPointerDown={() => setPlayingMotion(true)}
+              aria-pressed={playingMotion}
+              className={`flex h-8 items-center gap-1.5 rounded-md px-2.5 text-[12px] transition-colors whitespace-nowrap ${
+                playingMotion
+                  ? 'bg-[#E5A93B] font-semibold text-[#111214]'
+                  : 'text-[#D7DBE3] hover:bg-[#1E222A] hover:text-white'
+              }`}
+            >
+              <Radio className="h-3.5 w-3.5" />
+              {item.is_live_photo ? 'Live' : 'Motion'}
+            </button>
+          )}
           <button
             type="button"
             onClick={onStartSlideshowFromHere}
@@ -221,39 +292,102 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
             </button>
           )}
 
-          {item.is_offline ? (
+          {isUnavailable ? (
             <div className="flex flex-col items-center gap-3">
-              <img
-                key={item.id}
-                src={item.thumb_url}
-                alt={item.filename}
-                referrerPolicy="no-referrer"
-                className="max-h-[calc(100vh-140px)] max-w-full select-none rounded object-contain opacity-90"
-              />
-              <p className="rounded bg-[#1A1D24] px-3 py-1 text-[12px] text-[#E5A93B]">
-                Drive offline — showing cached preview (metadata, tags, and ratings stay editable)
+              {cachedPreviewSrc ? (
+                <img
+                  key={item.id}
+                  src={cachedPreviewSrc}
+                  alt={item.filename}
+                  referrerPolicy="no-referrer"
+                  className="max-h-[calc(100vh-148px)] max-w-full select-none rounded object-contain opacity-90"
+                />
+              ) : (
+                <div className="flex h-64 w-96 items-center justify-center rounded border border-[#242830] bg-[#131519] text-[13px] text-[#8B93A3]">
+                  No cached preview available
+                </div>
+              )}
+              <p className="max-w-xl rounded bg-[#1A1D24] px-3.5 py-1.5 text-center text-[12px] text-[#E5A93B]">
+                {unavailableMessage}
               </p>
             </div>
           ) : item.media_type === 'video' ? (
-            <video
-              key={item.id}
-              src={item.media_url}
-              controls
-              autoPlay
-              playsInline
-              className="max-h-full max-w-full rounded bg-black shadow-2xl"
-            />
+            videoError ? (
+              <div className="flex flex-col items-center gap-3">
+                {cachedPreviewSrc && (
+                  <img
+                    src={cachedPreviewSrc}
+                    alt={item.filename}
+                    referrerPolicy="no-referrer"
+                    className="max-h-[calc(100vh-148px)] max-w-full select-none rounded object-contain opacity-85"
+                  />
+                )}
+                <p className="max-w-lg rounded bg-[#1A1D24] px-3.5 py-1.5 text-center text-[12px] text-[#FCA5A5]">
+                  This video could not be decoded in the embedded viewer (both original and H.264 SDR fallback failed).
+                </p>
+              </div>
+            ) : (
+              <div className="flex max-h-full max-w-full flex-col items-center gap-2">
+                <video
+                  key={`${item.id}-${useH264Fallback ? 'h264' : 'orig'}`}
+                  src={useH264Fallback ? item.h264_url : item.media_url}
+                  poster={cachedPreviewSrc || undefined}
+                  controls
+                  autoPlay
+                  playsInline
+                  onError={() => {
+                    if (!useH264Fallback && item.h264_url) {
+                      setUseH264Fallback(true);
+                    } else {
+                      setVideoError(true);
+                    }
+                  }}
+                  className="max-h-[calc(100vh-132px)] max-w-full rounded bg-black shadow-2xl"
+                />
+                {useH264Fallback && (
+                  <p className="rounded bg-[#1A1D24] px-2.5 py-1 text-[11px] text-[#A1A7B3]">
+                    Playing cached H.264 SDR fallback preview
+                  </p>
+                )}
+              </div>
+            )
           ) : (
             <div className="relative inline-flex max-h-full max-w-full items-center justify-center">
               <img
-                key={item.id}
-                src={item.media_url}
+                key={`${item.id}-${imgFallbackLevel}`}
+                src={photoSrc}
                 alt={item.filename}
                 referrerPolicy="no-referrer"
+                onError={() => {
+                  if (imgFallbackLevel < 2) {
+                    setImgFallbackLevel((lvl) => (lvl === 0 ? 1 : 2));
+                  }
+                }}
                 className="max-h-[calc(100vh-96px)] max-w-full select-none object-contain"
               />
+
+              {/* Live Photo / Samsung Motion Photo inline video overlay */}
+              {playingMotion && item.motion_url && (
+                <video
+                  key={`${item.id}-motion-${motionUseH264 ? 'h264' : 'orig'}`}
+                  src={motionUseH264 ? `${item.motion_url}?h264=1` : item.motion_url}
+                  autoPlay
+                  loop
+                  playsInline
+                  onError={() => {
+                    if (!motionUseH264) {
+                      setMotionUseH264(true);
+                    } else {
+                      setPlayingMotion(false);
+                    }
+                  }}
+                  className="absolute inset-0 h-full w-full bg-black object-contain"
+                />
+              )}
+
               {/* Face bounding boxes */}
               {showFaces &&
+                !playingMotion &&
                 item.faces.map((face) => (
                   <div
                     key={face.id}
@@ -340,8 +474,9 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
               <dl className="space-y-1.5 text-[12px]">
                 <div className="flex justify-between gap-2">
                   <dt className="text-[#7E8594]">Date</dt>
-                  <dd className="font-mono tabular-nums text-[#E5E7EB]">
+                  <dd className="text-right font-mono tabular-nums text-[#E5E7EB]">
                     {formatDisplayDate(item.taken_at)} · {item.taken_at.slice(11, 16)}
+                    {item.taken_tz_offset ? ` (${item.taken_tz_offset})` : ''}
                   </dd>
                 </div>
                 {item.camera_model && (
@@ -372,10 +507,9 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
                   </div>
                 )}
                 <div className="flex justify-between gap-2">
-                  <dt className="text-[#7E8594]">File</dt>
-                  <dd className="font-mono text-[11px] tabular-nums text-[#C4C9D4]">
-                    {item.format} · {item.width}×{item.height} · {formatFileSize(item.file_size)}
-                    {item.duration_sec ? ` · ${formatDuration(item.duration_sec)}` : ''}
+                  <dt className="shrink-0 text-[#7E8594]">File</dt>
+                  <dd className="text-right font-mono text-[11px] tabular-nums text-[#C4C9D4]">
+                    {fileTechTokens.join(' · ')}
                   </dd>
                 </div>
                 <div className="flex justify-between gap-2">

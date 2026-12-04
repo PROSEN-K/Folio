@@ -1,15 +1,17 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, MapPin, Play, Star } from 'lucide-react';
+import { Check, Film, Image as ImageIcon, MapPin, Play, Star } from 'lucide-react';
 import { computeVirtualGrid } from '../lib/virtualGrid';
 import { formatDuration } from '../lib/slideshow';
 import type { MediaItem } from '../types';
 
 interface VirtualMediaGridProps {
-  items: MediaItem[];
+  itemsByIndex: Map<number, MediaItem>;
+  totalCount: number;
   totalLibraryCount: number;
   thumbSize: number;
   selectedIds: Set<number>;
   loading: boolean;
+  onVisibleRangeChange?: (startIndex: number, endIndex: number) => void;
   onOpenItem: (index: number) => void;
   onToggleSelect: (id: number, index: number, shiftKey: boolean) => void;
   onClearFilters: () => void;
@@ -20,11 +22,13 @@ const GAP = 10;
 const PADDING = 20;
 
 export const VirtualMediaGrid: React.FC<VirtualMediaGridProps> = ({
-  items,
+  itemsByIndex,
+  totalCount,
   totalLibraryCount,
   thumbSize,
   selectedIds,
   loading,
+  onVisibleRangeChange,
   onOpenItem,
   onToggleSelect,
   onClearFilters,
@@ -33,6 +37,8 @@ export const VirtualMediaGrid: React.FC<VirtualMediaGridProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [viewport, setViewport] = useState({ width: 1100, height: 760 });
   const [scrollTop, setScrollTop] = useState(0);
+  const [activeMotionId, setActiveMotionId] = useState<number | null>(null);
+  const [failedThumbIds, setFailedThumbIds] = useState<Set<number>>(new Set());
 
   useEffect(() => {
     const el = containerRef.current;
@@ -49,14 +55,14 @@ export const VirtualMediaGrid: React.FC<VirtualMediaGridProps> = ({
     return () => ro.disconnect();
   }, []);
 
-  // Reset scroll when item list shrinks dramatically
+  // Reset scroll when filtered result count shrinks dramatically
   useEffect(() => {
     const el = containerRef.current;
-    if (el && scrollTop > 0 && items.length < 100) {
+    if (el && scrollTop > 0 && totalCount < 100) {
       el.scrollTop = 0;
       setScrollTop(0);
     }
-  }, [items.length]);
+  }, [totalCount]);
 
   const metrics = useMemo(
     () =>
@@ -64,31 +70,38 @@ export const VirtualMediaGrid: React.FC<VirtualMediaGridProps> = ({
         containerWidth: viewport.width,
         containerHeight: viewport.height,
         scrollTop,
-        itemCount: items.length,
+        itemCount: totalCount,
         targetThumbSize: thumbSize,
         gap: GAP,
         overscanRows: 3,
       }),
-    [viewport.width, viewport.height, scrollTop, items.length, thumbSize]
+    [viewport.width, viewport.height, scrollTop, totalCount, thumbSize]
   );
+
+  // Trigger SQLite page fetches whenever the visible index window changes
+  useEffect(() => {
+    if (totalCount > 0 && metrics.endIndex >= metrics.startIndex && onVisibleRangeChange) {
+      onVisibleRangeChange(metrics.startIndex, metrics.endIndex);
+    }
+  }, [totalCount, metrics.startIndex, metrics.endIndex, onVisibleRangeChange]);
 
   const visibleSlice = useMemo(() => {
     if (metrics.endIndex < metrics.startIndex) return [];
-    const list: { item: MediaItem; index: number; top: number; left: number }[] = [];
+    const list: { item: MediaItem | undefined; index: number; top: number; left: number }[] = [];
     for (let i = metrics.startIndex; i <= metrics.endIndex; i++) {
       const row = Math.floor(i / metrics.columns);
       const col = i % metrics.columns;
       list.push({
-        item: items[i],
+        item: itemsByIndex.get(i),
         index: i,
         top: row * metrics.rowHeight,
         left: col * (metrics.cellSize + GAP),
       });
     }
     return list;
-  }, [items, metrics]);
+  }, [itemsByIndex, metrics]);
 
-  if (loading && items.length === 0) {
+  if (loading && totalCount === 0) {
     return (
       <div className="grid grid-cols-2 gap-3 p-5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
         {Array.from({ length: 15 }).map((_, i) => (
@@ -101,13 +114,13 @@ export const VirtualMediaGrid: React.FC<VirtualMediaGridProps> = ({
     );
   }
 
-  if (!loading && items.length === 0) {
+  if (!loading && totalCount === 0) {
     if (totalLibraryCount === 0) {
       return (
         <div className="flex flex-1 flex-col items-center justify-center p-12 text-center">
           <p className="text-[16px] font-semibold text-white">Your Folio library is empty</p>
           <p className="mt-2 max-w-md text-[13px] leading-relaxed text-[#8B93A3]">
-            Add any local folder, external drive, or NAS path. Folio indexes JPG, HEIC, and MP4 files in place without ever modifying or copying your originals.
+            Add any local folder, external drive, or NAS path. Folio indexes JPG, HEIC, PNG, MP4, and MOV files in place without ever modifying or copying your originals.
           </p>
           <button
             type="button"
@@ -158,7 +171,33 @@ export const VirtualMediaGrid: React.FC<VirtualMediaGridProps> = ({
           }}
         >
           {visibleSlice.map(({ item, index, top, left }) => {
+            if (!item) {
+              return (
+                <div
+                  key={`slot-${index}`}
+                  style={{
+                    position: 'absolute',
+                    top: `${top}px`,
+                    left: `${left}px`,
+                    width: `${metrics.cellSize}px`,
+                    height: `${metrics.cellSize}px`,
+                  }}
+                  className="animate-pulse rounded-[6px] bg-[#181B20] ring-1 ring-[#252932]"
+                />
+              );
+            }
+
             const isSelected = selectedIds.has(item.id);
+            const hasMotion = Boolean(
+              (item.is_live_photo || item.is_motion_photo) &&
+                item.motion_url &&
+                !item.is_offline &&
+                !item.is_missing
+            );
+            const showMotionVideo = hasMotion && activeMotionId === item.id;
+            const showPlaceholder =
+              !item.thumb_ready || !item.thumb_url || failedThumbIds.has(item.id);
+
             return (
               <div
                 key={item.id}
@@ -168,6 +207,15 @@ export const VirtualMediaGrid: React.FC<VirtualMediaGridProps> = ({
                   left: `${left}px`,
                   width: `${metrics.cellSize}px`,
                   height: `${metrics.cellSize}px`,
+                }}
+                onMouseEnter={() => {
+                  if (hasMotion) setActiveMotionId(item.id);
+                }}
+                onMouseLeave={() => {
+                  if (activeMotionId === item.id) setActiveMotionId(null);
+                }}
+                onPointerDown={() => {
+                  if (hasMotion) setActiveMotionId(item.id);
                 }}
                 className={`group overflow-hidden rounded-[6px] bg-[#181B20] transition-[box-shadow] duration-150 ${
                   isSelected
@@ -186,16 +234,48 @@ export const VirtualMediaGrid: React.FC<VirtualMediaGridProps> = ({
                     }
                   }}
                   aria-label={`Open ${item.filename}`}
-                  className="block h-full w-full focus:outline-none focus-visible:ring-2 focus-visible:ring-[#E5A93B]"
+                  className="relative block h-full w-full focus:outline-none focus-visible:ring-2 focus-visible:ring-[#E5A93B]"
                 >
-                  <img
-                    src={item.thumb_url}
-                    alt={item.filename}
-                    loading="lazy"
-                    decoding="async"
-                    referrerPolicy="no-referrer"
-                    className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.02]"
-                  />
+                  {showPlaceholder ? (
+                    <div className="flex h-full w-full flex-col items-center justify-center gap-1.5 bg-[#181B20] px-3 text-[#6E7584]">
+                      {item.media_type === 'video' ? (
+                        <Film className="h-6 w-6 opacity-60" />
+                      ) : (
+                        <ImageIcon className="h-6 w-6 opacity-60" />
+                      )}
+                      <span className="font-mono text-[10px] tracking-wide uppercase">
+                        {item.thumb_ready ? item.format : 'Indexing preview…'}
+                      </span>
+                    </div>
+                  ) : (
+                    <img
+                      src={item.thumb_url}
+                      alt={item.filename}
+                      loading="lazy"
+                      decoding="async"
+                      referrerPolicy="no-referrer"
+                      onError={() =>
+                        setFailedThumbIds((prev) => {
+                          if (prev.has(item.id)) return prev;
+                          const next = new Set(prev);
+                          next.add(item.id);
+                          return next;
+                        })
+                      }
+                      className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.02]"
+                    />
+                  )}
+
+                  {showMotionVideo && item.motion_url && (
+                    <video
+                      src={item.motion_url}
+                      autoPlay
+                      loop
+                      muted
+                      playsInline
+                      className="pointer-events-none absolute inset-0 h-full w-full object-cover"
+                    />
+                  )}
                 </button>
 
                 {/* Selection Checkbox */}
@@ -216,11 +296,31 @@ export const VirtualMediaGrid: React.FC<VirtualMediaGridProps> = ({
                   <Check className="h-3.5 w-3.5 stroke-[2.5]" />
                 </button>
 
-                {/* Video duration / offline overlay */}
-                <div className="pointer-events-none absolute right-2 top-2 flex items-center gap-1">
+                {/* Top-right status & format overlays */}
+                <div className="pointer-events-none absolute right-2 top-2 flex flex-wrap justify-end gap-1">
                   {item.is_offline && (
                     <div className="rounded bg-black/80 px-1.5 py-0.5 font-mono text-[10px] text-[#E5A93B]">
                       Offline
+                    </div>
+                  )}
+                  {item.is_missing && !item.is_offline && (
+                    <div className="rounded bg-[#450A0A]/90 px-1.5 py-0.5 font-mono text-[10px] text-[#FCA5A5]">
+                      Missing
+                    </div>
+                  )}
+                  {item.is_live_photo && (
+                    <div className="rounded bg-black/75 px-1.5 py-0.5 font-mono text-[10px] text-white">
+                      Live
+                    </div>
+                  )}
+                  {item.is_motion_photo && !item.is_live_photo && (
+                    <div className="rounded bg-black/75 px-1.5 py-0.5 font-mono text-[10px] text-white">
+                      Motion
+                    </div>
+                  )}
+                  {item.is_hdr && (
+                    <div className="rounded bg-black/75 px-1.5 py-0.5 font-mono text-[10px] text-[#D7DBE3]">
+                      HDR
                     </div>
                   )}
                   {item.media_type === 'video' && (

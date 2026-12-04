@@ -1,0 +1,23 @@
+Folio Core Benchmark | ExifTool=/tmp/exiftool/exiftool | FFmpeg=ffmpeg | run_thumbs=true
+=== PASS 1: Initial Full Index (Non-Blocking Scan + ExifTool -stay_open) ===
+  [scan] phase=indexing scanned=1080/5020 added=1080 moved=0 unchanged=0 offline=0
+  [scan] phase=indexing scanned=2040/5020 added=2040 moved=0 unchanged=0 offline=0
+  [scan] phase=indexing scanned=3000/5020 added=3000 moved=0 unchanged=0 offline=0
+  [scan] phase=indexing scanned=4080/5020 added=4080 moved=0 unchanged=0 offline=0
+  [scan] phase=indexing scanned=5020/5020 added=5020 moved=0 unchanged=0 offline=0
+  [scan] phase=complete scanned=5020/5020 added=5020 moved=0 unchanged=0 offline=0
+PASS 1 SCAN RESULT: added=5020 live_paired=60 motion_detected=0 elapsed_ms=36922 (136.0 files/sec)
+
+=== PASS 1B: Background Thumbnail Worker Pool (CPU-1 threads, 256px + 1024px) ===
+  [thumbs] completed=1000/4960 succeeded=1000 failed=0
+  [thumbs] completed=2000/4960 succeeded=2000 failed=0
+  [thumbs] completed=3000/4960 succeeded=3000 failed=0
+  [thumbs] completed=4000/4960 succeeded=4000 failed=0
+  [thumbs] completed=4960/4960 succeeded=4960 failed=0
+THUMBNAIL POOL RESULT: total=4960 succeeded=4960 failed=0 heic_thumbs=360 elapsed_ms=91812 (54.0 items/sec)
+LIBRARY STATS: total_media=4960 photos=4860 videos=100 live_photos=60 motion_photos=0
+STORAGE STATS: db_size_kb=4324 thumb_256_count=4960 (10262 KB) thumb_1024_count=4960 (41741 KB) total_thumb_cache_kb=52003
+IMPORTED METADATA: tag_assignments=4560 unique_tags=7 rated_files=4560 named_faces=4200 unique_people=2 with_gps=4560
+
+=== PASS 2: Incremental Rescan (Unchanged Files) ===
+PASS 2 RESULT: unchanged=5020 added=0 moved=0 missing=0 offline=0 elapsed_ms=121

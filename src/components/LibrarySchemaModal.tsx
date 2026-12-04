@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { FolderOpen, FolderPlus, HardDrive, RefreshCw, Trash2, X } from 'lucide-react';
 import {
   addWatchedRoot,
+  forgetMissingMedia,
   isTauriRuntime,
   pickNativeFolder,
   purgeOfflineMedia,
@@ -25,6 +26,8 @@ interface LibrarySchemaModalProps {
   lastRescan: RescanResult | null;
   exiftoolAvailable: boolean;
   exiftoolPath: string | null;
+  ffmpegAvailable: boolean;
+  ffmpegPath: string | null;
   onRescan: () => Promise<void>;
   onRefresh: () => Promise<void>;
   onClose: () => void;
@@ -38,6 +41,8 @@ export const LibrarySchemaModal: React.FC<LibrarySchemaModalProps> = ({
   lastRescan,
   exiftoolAvailable,
   exiftoolPath,
+  ffmpegAvailable,
+  ffmpegPath,
   onRescan,
   onRefresh,
   onClose,
@@ -48,6 +53,7 @@ export const LibrarySchemaModal: React.FC<LibrarySchemaModalProps> = ({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [confirmForgetMissing, setConfirmForgetMissing] = useState(false);
   const inTauri = isTauriRuntime();
 
   const handleNativeBrowse = async () => {
@@ -110,10 +116,26 @@ export const LibrarySchemaModal: React.FC<LibrarySchemaModalProps> = ({
     setNotice(null);
     try {
       const removed = await purgeOfflineMedia(rootId);
-      setNotice(`Explicitly removed ${removed.toLocaleString()} offline file record(s) from SQLite.`);
+      setNotice(`Removed ${removed.toLocaleString()} offline drive record(s) from SQLite.`);
       await onRefresh();
     } catch (err: any) {
       setError(err?.message || 'Failed to purge offline media.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleForgetMissing = async () => {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const removed = await forgetMissingMedia();
+      setConfirmForgetMissing(false);
+      setNotice(`Forgot ${removed.toLocaleString()} missing file record(s) from SQLite.`);
+      await onRefresh();
+    } catch (err: any) {
+      setError(err?.message || 'Failed to forget missing files.');
     } finally {
       setBusy(false);
     }
@@ -276,15 +298,13 @@ export const LibrarySchemaModal: React.FC<LibrarySchemaModalProps> = ({
                 </form>
               </div>
 
-              {/* Offline Drive Retention & Explicit Cleanup */}
-              <div className="rounded-md border border-[#242830] bg-[#121418] p-4">
+              {/* Offline Drives vs Missing Files Retention & Explicit Cleanup */}
+              <div className="space-y-3 rounded-md border border-[#242830] bg-[#121418] p-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
-                    <h3 className="text-[13px] font-semibold text-white">
-                      Offline Drives &amp; Missing Files
-                    </h3>
-                    <p className="mt-1 text-[12px] text-[#8B93A3]">
-                      Unreachable drives and missing files stay browsable and taggable with cached previews and metadata. Folio never auto-deletes library records.
+                    <h3 className="text-[13px] font-semibold text-white">Offline Drives</h3>
+                    <p className="mt-0.5 text-[12px] text-[#8B93A3]">
+                      Unreachable external drives or NAS roots stay browsable and taggable with cached 256px/1024px previews. Folio never auto-deletes them.
                     </p>
                   </div>
                   {(stats?.offlineCount ?? 0) > 0 && (
@@ -298,13 +318,77 @@ export const LibrarySchemaModal: React.FC<LibrarySchemaModalProps> = ({
                     </button>
                   )}
                 </div>
+
+                <div className="border-t border-[#22262E] pt-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h3 className="text-[13px] font-semibold text-white">
+                        Missing Files (Online Drives)
+                      </h3>
+                      <p className="mt-0.5 text-[12px] text-[#8B93A3]">
+                        Files deleted or moved outside watched folders while their drive is online are flagged as Missing (re-linked automatically by hash if moved).
+                      </p>
+                    </div>
+                    {(stats?.missingCount ?? 0) > 0 && !confirmForgetMissing && (
+                      <button
+                        type="button"
+                        disabled={busy || !inTauri}
+                        onClick={() => setConfirmForgetMissing(true)}
+                        className="h-8 rounded-md border border-[#7F1D1D] bg-[#450A0A]/50 px-3 text-[12px] font-medium text-[#FCA5A5] hover:bg-[#5B1313] whitespace-nowrap"
+                      >
+                        Forget {stats?.missingCount.toLocaleString()} Missing Files
+                      </button>
+                    )}
+                  </div>
+
+                  {confirmForgetMissing && (
+                    <div className="mt-2.5 flex flex-wrap items-center justify-between gap-3 rounded-md border border-[#7F1D1D] bg-[#360A0A]/70 px-3 py-2.5 text-[12px]">
+                      <p className="text-[#FECACA]">
+                        Forget {(stats?.missingCount ?? 0).toLocaleString()} missing file(s)? This removes their index entries from SQLite and cannot be undone. Offline drives are not affected.
+                      </p>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => setConfirmForgetMissing(false)}
+                          className="h-7 rounded border border-[#4A5161] px-2.5 text-[12px] text-[#E5E7EB] hover:bg-[#252932]"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={handleForgetMissing}
+                          className="h-7 rounded bg-[#DC2626] px-2.5 text-[12px] font-semibold text-white hover:bg-[#EF4444]"
+                        >
+                          Confirm Forget
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
                 {inTauri && (
-                  <p className="mt-2 font-mono text-[11px] text-[#7E8594]">
-                    ExifTool:{' '}
-                    {exiftoolAvailable
-                      ? exiftoolPath || 'detected'
-                      : 'Not found — bundle sidecar or install exiftool in PATH for EXIF/XMP/face import'}
-                  </p>
+                  <div className="space-y-1 border-t border-[#22262E] pt-3 font-mono text-[11px] text-[#7E8594]">
+                    <p>
+                      ExifTool:{' '}
+                      {exiftoolAvailable
+                        ? exiftoolPath || 'detected'
+                        : 'Not found — bundle sidecar or install exiftool in PATH'}
+                    </p>
+                    <p>
+                      FFmpeg (LGPL fallback):{' '}
+                      {ffmpegAvailable
+                        ? ffmpegPath || 'detected'
+                        : 'Not found — macOS uses sips; Windows uses WIC first then bundled LGPL FFmpeg'}
+                    </p>
+                    {stats && (
+                      <p>
+                        SQLite DB: {(stats.dbSizeKb / 1024).toFixed(1)} MB · Thumbnail Cache:{' '}
+                        {(stats.thumbCacheKb / 1024).toFixed(1)} MB
+                      </p>
+                    )}
+                  </div>
                 )}
               </div>
 
@@ -314,8 +398,9 @@ export const LibrarySchemaModal: React.FC<LibrarySchemaModalProps> = ({
                 {lastRescan && (
                   <p className="mb-2 font-mono text-[11px] text-[#E5A93B]">
                     Latest scan ({(lastRescan.durationMs / 1000).toFixed(2)}s): +{lastRescan.added} added ·{' '}
-                    {lastRescan.moved} moved · {lastRescan.offline} offline · {lastRescan.unchanged} unchanged ·{' '}
-                    {lastRescan.importedTags} tags · {lastRescan.importedRatings} ratings · {lastRescan.importedFaces} faces
+                    {lastRescan.moved} moved · {lastRescan.offline} offline · {lastRescan.missing} missing ·{' '}
+                    {lastRescan.unchanged} unchanged · {lastRescan.importedTags} tags ·{' '}
+                    {lastRescan.importedRatings} ratings · {lastRescan.importedFaces} faces
                   </p>
                 )}
                 {recentScans.length === 0 ? (
@@ -339,29 +424,29 @@ export const LibrarySchemaModal: React.FC<LibrarySchemaModalProps> = ({
           {tab === 'stack' && (
             <div className="space-y-4 text-[13px] leading-relaxed text-[#C4C9D4]">
               <p className="text-[#E5E7EB]">
-                Folio desktop architecture (Tauri v2 + Rust core + bundled SQLite WAL + ExifTool sidecar):
+                Folio desktop architecture (Tauri v2 + Rust core + bundled SQLite WAL + ExifTool + WIC / LGPL FFmpeg):
               </p>
               <dl className="divide-y divide-[#242830] rounded-md border border-[#242830] bg-[#111214]">
                 {[
                   [
                     'Desktop Shell & Protocol',
-                    'Tauri v2 (Rust) + native WebView (WKWebView on macOS, WebView2 on Windows). Custom folio:// protocol streams cached thumbnails, Range-seekable MP4 originals, and cached offline map tiles directly from disk.',
+                    'Tauri v2 (Rust) + native WebView (WKWebView on macOS, WebView2 on Windows). Custom folio:// protocol serves 256px/1024px cached thumbnails, on-demand 2560px HEIC JPEG previews, Range-seekable MP4/MOV streams, cached H.264 SDR fallbacks, Live/Motion video clips, and offline map tiles.',
                   ],
                   [
-                    'Local Database',
-                    'Single-file SQLite 3 (rusqlite bundled) in WAL mode inside the OS app data folder. Zero sidecar files; media folders remain strictly read-only.',
+                    'Local Database & Paging',
+                    'Single-file SQLite 3 (rusqlite bundled) in WAL mode inside OS app data dir alongside hash-keyed caches. Grid queries page via LIMIT/OFFSET so 50,000+ libraries stay fast with minimal memory.',
                   ],
                   [
-                    'Scanner & Hashing',
-                    'Background Rust scanner using walkdir + rayon + xxHash3 (first 1 MB + last 1 MB + file size). Skips unchanged files by size + mtime, re-links moved/renamed files by hash, and preserves offline drives without auto-deleting.',
+                    'HEIC & Background Thumbnails',
+                    'Non-blocking CPU-1 worker pool generates EXIF-oriented 256px grid and 1024px preview JPEGs plus 10%-duration video poster frames. Uses macOS sips, Windows native WIC (windows crate) with bundled dynamic LGPL FFmpeg fallback, and HDR-to-SDR tone-mapping.',
                   ],
                   [
-                    'Metadata & Face Import',
-                    'ExifTool sidecar running persistently in -stay_open -json -G -n -struct batch mode. Imports EXIF/QuickTime dates, camera, lens, orientation, GPS, XMP:Rating, Lightroom/digiKam hierarchical tags, and MWG-RS + Microsoft Photo face boxes.',
+                    'Phone Formats & Timezones',
+                    'Indexes JPG, HEIC, PNG, MP4, and MOV. Pairs iPhone Live Photos by ContentIdentifier/basename, extracts Samsung Motion Photo MP4s read-only into cache, respects EXIF + QuickTime rotation, ISO 6709 GPS, UTC + local timezone offsets, and filename date fallbacks.',
                   ],
                   [
-                    'Live File Watching',
-                    'Cross-platform notify crate (FSEvents on macOS, ReadDirectoryChangesW on Windows, inotify on Linux) with debounced incremental rescans.',
+                    'Metadata, Watchers & Offline',
+                    'Persistent ExifTool (-stay_open -json -G -n -struct) imports tags, ratings, and MWG-RS/MS-Photo faces. notify watches live edits; distinguishes Offline drives from Missing files on online drives.',
                   ],
                 ].map(([title, desc]) => (
                   <div key={title} className="grid grid-cols-1 gap-1 px-4 py-3 sm:grid-cols-[200px_1fr]">

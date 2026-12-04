@@ -1,5 +1,5 @@
 export type MediaType = 'photo' | 'video';
-export type MediaFormat = 'JPG' | 'HEIC' | 'MP4';
+export type MediaFormat = 'JPG' | 'HEIC' | 'PNG' | 'MP4' | 'MOV';
 
 export interface WatchedRoot {
   id: number;
@@ -77,7 +77,12 @@ export interface MediaItem {
   height: number;
   duration_sec: number | null;
   orientation: number;
+  video_rotation: number;
+  video_codec: string | null;
+  is_hdr: boolean;
   taken_at: string;
+  taken_at_utc: string | null;
+  taken_tz_offset: string | null;
   camera_make: string | null;
   camera_model: string | null;
   lens_model: string | null;
@@ -90,8 +95,16 @@ export interface MediaItem {
   location_name: string | null;
   rating: number;
   is_offline: boolean;
+  is_missing: boolean;
+  thumb_ready: boolean;
+  is_live_photo: boolean;
+  is_motion_photo: boolean;
   thumb_url: string;
+  preview_url: string;
+  full_preview_url: string;
   media_url: string;
+  h264_url: string;
+  motion_url: string | null;
   tags: { id: number; name: string; full_path: string }[];
   faces: FaceRegion[];
 }
@@ -103,11 +116,14 @@ export interface MediaFilter {
   personId: number | null;
   minRating: number;
   mediaType: 'all' | 'photo' | 'video';
-  format: 'all' | 'JPG' | 'HEIC' | 'MP4';
+  format: 'all' | 'JPG' | 'HEIC' | 'PNG' | 'MP4' | 'MOV';
   gps: 'all' | 'has_gps' | 'no_gps';
+  missingOnly: boolean;
   dateFrom: string;
   dateTo: string;
   sortBy: 'taken_desc' | 'taken_asc' | 'rating_desc' | 'name_asc';
+  limit?: number;
+  offset?: number;
 }
 
 export interface RescanResult {
@@ -115,8 +131,11 @@ export interface RescanResult {
   updated: number;
   moved: number;
   offline: number;
+  missing: number;
   deleted: number;
   unchanged: number;
+  livePhotosPaired: number;
+  motionPhotosDetected: number;
   importedTags: number;
   importedRatings: number;
   importedFaces: number;
@@ -138,6 +157,17 @@ export interface ScanProgress {
   done: boolean;
 }
 
+export interface ThumbProgress {
+  completed: number;
+  total: number;
+  succeeded: number;
+  failed: number;
+  mediaId: number | null;
+  thumbUrl: string | null;
+  previewUrl: string | null;
+  done: boolean;
+}
+
 export interface GeoCluster {
   id: string;
   lat: number;
@@ -155,10 +185,15 @@ export interface LibraryStats {
   hasGpsCount: number;
   noGpsCount: number;
   offlineCount: number;
+  missingCount: number;
+  livePhotosCount: number;
+  motionPhotosCount: number;
+  pendingThumbsCount: number;
   pendingFacesCount: number;
   peopleCount: number;
   tagsCount: number;
   cachedTilesCount: number;
+  thumbCacheKb: number;
   dbSizeKb: number;
 }
 

@@ -1,9 +1,9 @@
 [package]
 name = "folio-core"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
-description = "Core offline photo/video SQLite engine, ExifTool batch importer, xxHash indexer, and filesystem watcher for Folio"
+description = "Core offline photo/video SQLite engine, ExifTool batch importer, xxHash indexer, WIC/FFmpeg HEIC decoder, and filesystem watcher for Folio"
 
 [dependencies]
 rusqlite = { version = "0.32", features = ["bundled"] }
@@ -16,6 +16,13 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 thiserror = "2"
 rayon = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Imaging",
+    "Win32_System_Com",
+] }
 
 [[bin]]
 name = "folio-scan-bench"

@@ -4,5 +4,13 @@ dist/
 coverage/
 .DS_Store
 *.log
+!BENCHMARK_5000.log
 .env*
 !.env.example
+.playwright-cli/
+src-tauri/target/
+src-tauri/gen/
+src-tauri/binaries/exiftool-*
+src-tauri/binaries/exiftool_files/
+src-tauri/resources/exiftool*
+src-tauri/resources/ffmpeg/

@@ -1,0 +1,137 @@
+name: Build Folio Desktop (macOS + Windows)
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            rust_target: aarch64-apple-darwin
+            artifact_name: folio-macos-arm64
+          - os: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            artifact_name: folio-windows-x64
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install frontend dependencies (clean npm install)
+        run: npm ci
+
+      - name: TypeScript lint and frontend unit tests
+        run: |
+          npm run lint
+          npm test
+
+      - name: Download ExifTool sidecar (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p src-tauri/binaries src-tauri/resources/exiftool-dist
+          curl -sSfL "https://github.com/exiftool/exiftool/archive/refs/heads/master.tar.gz" -o /tmp/exiftool.tar.gz
+          tar -xzf /tmp/exiftool.tar.gz -C /tmp
+          ET_DIR=$(find /tmp -maxdepth 1 -type d -name 'exiftool-*' | head -n 1)
+          cp "$ET_DIR/exiftool" src-tauri/resources/exiftool-dist/exiftool
+          cp -R "$ET_DIR/lib" src-tauri/resources/exiftool-dist/lib
+          chmod +x src-tauri/resources/exiftool-dist/exiftool
+
+          cat << 'EOF' > "src-tauri/binaries/exiftool-${{ matrix.rust_target }}"
+          #!/bin/sh
+          DIR="$(cd "$(dirname "$0")" && pwd)"
+          if [ -x "$DIR/../Resources/exiftool-dist/exiftool" ]; then
+            exec /usr/bin/perl "$DIR/../Resources/exiftool-dist/exiftool" "$@"
+          elif [ -x "$DIR/exiftool-dist/exiftool" ]; then
+            exec /usr/bin/perl "$DIR/exiftool-dist/exiftool" "$@"
+          elif [ -x /opt/homebrew/bin/exiftool ]; then
+            exec /opt/homebrew/bin/exiftool "$@"
+          else
+            exec exiftool "$@"
+          fi
+          EOF
+          chmod +x "src-tauri/binaries/exiftool-${{ matrix.rust_target }}"
+          /usr/bin/perl src-tauri/resources/exiftool-dist/exiftool -ver
+          echo "FOLIO_EXIFTOOL_PATH=$(pwd)/src-tauri/resources/exiftool-dist/exiftool" >> "$GITHUB_ENV"
+
+      - name: Download ExifTool + LGPL dynamic FFmpeg sidecar (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path src-tauri\binaries, src-tauri\resources\ffmpeg | Out-Null
+
+          # 1. Official Phil Harvey ExifTool Windows 64-bit release (Artistic / GPL-1.0-or-later)
+          $etVer = (Invoke-RestMethod -Uri "https://exiftool.org/ver.txt").Trim()
+          $etZip = "$env:TEMP\exiftool-$etVer-win64.zip"
+          curl.exe -fSL "https://sourceforge.net/projects/exiftool/files/exiftool-${etVer}_64.zip/download" -o $etZip
+          Expand-Archive -Path $etZip -DestinationPath "$env:TEMP\exiftool-extract" -Force
+          $etRoot = Get-ChildItem -Path "$env:TEMP\exiftool-extract" -Directory | Select-Object -First 1
+          Copy-Item "$($etRoot.FullName)\exiftool(-k).exe" "src-tauri\binaries\exiftool-${{ matrix.rust_target }}.exe" -Force
+          Copy-Item "$($etRoot.FullName)\exiftool_files" "src-tauri\resources\exiftool_files" -Recurse -Force
+          # Also place exiftool_files next to binary during dev/test verification
+          Copy-Item "$($etRoot.FullName)\exiftool_files" "src-tauri\binaries\exiftool_files" -Recurse -Force
+          & "src-tauri\binaries\exiftool-${{ matrix.rust_target }}.exe" -ver
+          "FOLIO_EXIFTOOL_PATH=$((Resolve-Path "src-tauri\binaries\exiftool-${{ matrix.rust_target }}.exe").Path)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          # 2. LGPL dynamic FFmpeg build with HEVC decode (BtbN win64-lgpl-shared)
+          $ffZip = "$env:TEMP\ffmpeg-lgpl-shared.zip"
+          Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl-shared.zip" -OutFile $ffZip
+          Expand-Archive -Path $ffZip -DestinationPath "$env:TEMP\ffmpeg-extract" -Force
+          $ffRoot = Get-ChildItem -Path "$env:TEMP\ffmpeg-extract" -Directory | Select-Object -First 1
+          Copy-Item "$($ffRoot.FullName)\bin\ffmpeg.exe" "src-tauri\resources\ffmpeg\" -Force
+          Copy-Item "$($ffRoot.FullName)\bin\ffprobe.exe" "src-tauri\resources\ffmpeg\" -Force
+          Copy-Item "$($ffRoot.FullName)\bin\*.dll" "src-tauri\resources\ffmpeg\" -Force
+          Copy-Item "$($ffRoot.FullName)\LICENSE.txt" "src-tauri\resources\ffmpeg\LICENSE-LGPL.txt" -Force -ErrorAction SilentlyContinue
+          "FOLIO_FFMPEG_PATH=$((Resolve-Path "src-tauri\resources\ffmpeg\ffmpeg.exe").Path)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Run Rust folio-core tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml -p folio-core -- --nocapture
+
+      - name: Build Tauri v2 desktop bundle
+        run: npm run tauri:build -- --target ${{ matrix.rust_target }}
+
+      - name: Upload macOS DMG installer
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: |
+            src-tauri/target/${{ matrix.rust_target }}/release/bundle/dmg/*.dmg
+            src-tauri/target/${{ matrix.rust_target }}/release/bundle/macos/*.app
+          if-no-files-found: error
+
+      - name: Upload Windows MSI and NSIS installers
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: |
+            src-tauri/target/${{ matrix.rust_target }}/release/bundle/msi/*.msi
+            src-tauri/target/${{ matrix.rust_target }}/release/bundle/nsis/*.exe
+          if-no-files-found: error

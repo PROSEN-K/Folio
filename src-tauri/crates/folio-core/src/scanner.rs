@@ -1,11 +1,14 @@
 use crate::db::{ensure_folder_hierarchy, ensure_person, ensure_tag_hierarchy, DbError, FolioDb};
-use crate::exiftool::{resolve_exiftool_path, ExifToolWorker, ImportedMetadata};
+use crate::exiftool::{
+    detect_motion_photo_video_offset, parse_date_from_filename, resolve_exiftool_path,
+    ExifToolWorker, ImportedMetadata,
+};
 use crate::hash::fast_file_hash;
 use crate::models::{RescanResult, ScanProgress};
-use crate::thumbs::ensure_thumbnail;
+use crate::thumbs::{ensure_thumbnails_pair, resolve_ffmpeg_path};
 use chrono::{DateTime, Utc};
 use rayon::prelude::*;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,13 +19,15 @@ const EXIFTOOL_BATCH_SIZE: usize = 120;
 
 #[derive(Debug, Clone)]
 pub struct ScanOptions {
-    pub generate_thumbnails: bool,
+    /// Default is `false` so scanning finishes rapidly and thumbnails are generated
+    /// asynchronously by `run_thumbnail_pool` on a dedicated CPU-1 background pool.
+    pub generate_thumbnails_inline: bool,
 }
 
 impl Default for ScanOptions {
     fn default() -> Self {
         Self {
-            generate_thumbnails: true,
+            generate_thumbnails_inline: false,
         }
     }
 }
@@ -44,14 +49,17 @@ struct ExistingRow {
     file_size: i64,
     mtime_ms: i64,
     is_offline: bool,
+    is_missing: bool,
 }
 
-fn classify_extension(path: &Path) -> Option<(&'static str, &'static str)> {
+pub fn classify_extension(path: &Path) -> Option<(&'static str, &'static str)> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     match ext.as_str() {
         "jpg" | "jpeg" => Some(("JPG", "photo")),
-        "heic" => Some(("HEIC", "photo")),
+        "heic" | "heif" | "hif" => Some(("HEIC", "photo")),
+        "png" => Some(("PNG", "photo")),
         "mp4" => Some(("MP4", "video")),
+        "mov" => Some(("MOV", "video")),
         _ => None,
     }
 }
@@ -63,8 +71,34 @@ fn mtime_to_iso(mtime_ms: i64) -> String {
         .unwrap_or_else(|| "1970-01-01T00:00:00".to_string())
 }
 
-/// Incremental, strictly read-only scanner with offline-drive retention (home-gallery pattern),
-/// fast xxHash3 move re-linking, and persistent ExifTool batch metadata import.
+fn should_probe_motion_photo(file: &DiscoveredFile, meta: &ImportedMetadata) -> bool {
+    if file.media_type != "photo" || !matches!(file.format, "JPG" | "HEIC") {
+        return false;
+    }
+    if meta.motion_photo_flag {
+        return true;
+    }
+    let make_hint = meta
+        .camera_make
+        .as_deref()
+        .map(|m| {
+            let l = m.to_ascii_lowercase();
+            l.contains("samsung") || l.contains("google")
+        })
+        .unwrap_or(false);
+    let name_hint = {
+        let l = file.filename.to_ascii_lowercase();
+        l.contains("motion") || l.starts_with("mvimg") || l.contains("mp.jpg")
+    };
+    make_hint || name_hint
+}
+
+/// Incremental, strictly read-only scanner with:
+/// - Offline-drive vs Missing-file distinction (never auto-deletes!)
+/// - Fast xxHash3 move/rename re-linking
+/// - Persistent ExifTool batch metadata import (JPG/HEIC/PNG/MP4/MOV)
+/// - iPhone Live Photo pairing & Samsung Motion Photo detection
+/// - Non-blocking thumbnail cache check (full rendering handled by background `run_thumbnail_pool`)
 pub fn scan_watched_roots<F>(
     db: &FolioDb,
     target_root_id: Option<i64>,
@@ -98,19 +132,22 @@ where
     let mut total_updated = 0usize;
     let mut total_moved = 0usize;
     let mut total_offline = 0usize;
+    let mut total_missing = 0usize;
     let mut total_unchanged = 0usize;
+    let mut total_live_paired = 0usize;
+    let mut total_motion_detected = 0usize;
     let mut total_imported_tags = 0usize;
     let mut total_imported_ratings = 0usize;
     let mut total_imported_faces = 0usize;
 
-    // Spawn persistent ExifTool worker lazily only if there are new/changed files
     let exiftool_bin = resolve_exiftool_path(db.exiftool_override.as_deref());
+    let ffmpeg_bin = resolve_ffmpeg_path(db.ffmpeg_override.as_deref());
     let mut exif_worker: Option<ExifToolWorker> = None;
 
     for (root_id, root_path_str, root_label) in roots {
         let root_path = PathBuf::from(&root_path_str);
 
-        // 1. Offline drive check (home-gallery pattern): unreachable drive -> mark offline, NEVER delete!
+        // 1. Offline drive check: unreachable root -> mark root & its media OFFLINE (NOT missing!), keep metadata & cache!
         if fs::read_dir(&root_path).is_err() {
             let conn = db.connect()?;
             conn.execute("UPDATE watched_roots SET is_offline = 1 WHERE id = ?1", params![root_id])?;
@@ -158,12 +195,20 @@ where
         });
 
         let mut discovered: Vec<DiscoveredFile> = Vec::new();
-        for entry in WalkDir::new(&root_path).follow_links(false).into_iter().filter_map(Result::ok) {
+        for entry in WalkDir::new(&root_path)
+            .follow_links(false)
+            .into_iter()
+            .filter_map(Result::ok)
+        {
             if !entry.file_type().is_file() {
                 continue;
             }
             let p = entry.path();
-            if p.file_name().and_then(|n| n.to_str()).map(|s| s.starts_with('.')).unwrap_or(false) {
+            if p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.starts_with('.'))
+                .unwrap_or(false)
+            {
                 continue;
             }
             let Some((format, media_type)) = classify_extension(p) else {
@@ -210,7 +255,7 @@ where
             let mut by_src = HashMap::new();
             {
                 let mut stmt = conn.prepare(
-                    "SELECT m.id, m.source_file, m.file_size, m.mtime_ms, m.is_offline
+                    "SELECT m.id, m.source_file, m.file_size, m.mtime_ms, m.is_offline, m.is_missing
                      FROM media m
                      JOIN folders f ON m.folder_id = f.id
                      WHERE f.root_id = ?1",
@@ -223,6 +268,7 @@ where
                             file_size: r.get(2)?,
                             mtime_ms: r.get(3)?,
                             is_offline: r.get::<_, i64>(4)? != 0,
+                            is_missing: r.get::<_, i64>(5)? != 0,
                         },
                     ))
                 })?;
@@ -252,7 +298,7 @@ where
             if let Some(ex) = existing_by_source.get(&file.abs_str) {
                 if ex.file_size == file.file_size && ex.mtime_ms == file.mtime_ms {
                     seen_media_ids.insert(ex.id);
-                    if ex.is_offline {
+                    if ex.is_offline || ex.is_missing {
                         restored_online_ids.push(ex.id);
                     }
                     total_unchanged += 1;
@@ -262,12 +308,12 @@ where
             needs_hash.push(file);
         }
 
-        // Bring back any unchanged files that were previously marked offline (drive reconnected!)
+        // Bring back any unchanged files that were previously marked offline or missing
         if !restored_online_ids.is_empty() {
             let mut conn = db.connect()?;
             let tx = conn.transaction()?;
             {
-                let mut upd = tx.prepare("UPDATE media SET is_offline = 0 WHERE id = ?1")?;
+                let mut upd = tx.prepare("UPDATE media SET is_offline = 0, is_missing = 0 WHERE id = ?1")?;
                 for id in restored_online_ids {
                     upd.execute(params![id])?;
                 }
@@ -305,10 +351,11 @@ where
 
         for (file, hash) in hashed {
             if let Some(&existing_id) = hash_map.get(&hash) {
-                seen_media_ids.insert(existing_id);
-                moved_batch.push((existing_id, file));
+                if existing_id > 0 {
+                    seen_media_ids.insert(existing_id);
+                    moved_batch.push((existing_id, file));
+                }
             } else {
-                // Track hash so duplicate copies inside the same scan don't collide UNIQUE(content_hash)
                 hash_map.insert(hash.clone(), -1);
                 to_import.push((file, hash));
             }
@@ -361,39 +408,86 @@ where
                     }
                 }
 
-                // Generate thumbnails in parallel for this batch (if enabled)
-                let thumb_files: Vec<String> = if opts.generate_thumbnails {
-                    chunk
-                        .par_iter()
-                        .map(|(file, hash)| {
-                            let orient = meta_by_source
-                                .get(&file.abs_str)
-                                .map(|m| m.orientation)
-                                .unwrap_or(1);
-                            ensure_thumbnail(
+                // Detect Samsung Motion Photo embedded MP4 offsets in parallel (read-only)
+                let motion_offsets: Vec<Option<u64>> = chunk
+                    .par_iter()
+                    .map(|(file, _)| {
+                        let meta_ref = meta_by_source.get(&file.abs_str);
+                        let should = meta_ref
+                            .map(|m| should_probe_motion_photo(file, m))
+                            .unwrap_or_else(|| {
+                                file.media_type == "photo"
+                                    && matches!(file.format, "JPG" | "HEIC")
+                                    && file.filename.to_ascii_lowercase().contains("motion")
+                            });
+                        if should {
+                            detect_motion_photo_video_offset(
                                 &file.abs_path,
-                                &db.thumb_dir,
+                                true,
+                                meta_ref.and_then(|m| m.micro_video_offset),
+                                meta_ref.and_then(|m| m.motion_item_length),
+                            )
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+
+                // Check cache hits (or optionally render inline if explicitly requested)
+                let thumb_states: Vec<(String, i64)> = chunk
+                    .par_iter()
+                    .map(|(file, hash)| {
+                        let cached_name = format!("{}.jpg", hash);
+                        let has_both = db.thumb_256_dir.join(&cached_name).exists()
+                            && db.thumb_1024_dir.join(&cached_name).exists();
+                        if has_both {
+                            return (cached_name, 1);
+                        }
+                        if opts.generate_thumbnails_inline {
+                            let m = meta_by_source.get(&file.abs_str);
+                            let orient = m.map(|x| x.orientation).unwrap_or(1);
+                            let dur = m.and_then(|x| x.duration_sec);
+                            let hdr = m.map(|x| x.is_hdr).unwrap_or(false);
+                            if let Some(fname) = ensure_thumbnails_pair(
+                                &file.abs_path,
+                                &db.thumb_256_dir,
+                                &db.thumb_1024_dir,
                                 hash,
                                 file.media_type,
                                 file.format,
                                 orient,
-                            )
-                            .unwrap_or_default()
-                        })
-                        .collect()
-                } else {
-                    vec![String::new(); chunk.len()]
-                };
+                                dur,
+                                hdr,
+                                ffmpeg_bin.as_deref(),
+                            ) {
+                                return (fname, 1);
+                            }
+                        }
+                        (String::new(), 0)
+                    })
+                    .collect();
 
-                // Insert entire chunk in a single atomic SQLite transaction
                 let mut conn = db.connect()?;
                 let tx = conn.transaction()?;
-                for ((file, hash), thumb_file) in chunk.iter().zip(thumb_files.into_iter()) {
+                for (((file, hash), (thumb_file, thumb_ready)), motion_offset) in chunk
+                    .iter()
+                    .zip(thumb_states.into_iter())
+                    .zip(motion_offsets.into_iter())
+                {
                     let meta = meta_by_source.remove(&file.abs_str).unwrap_or_default();
                     let folder_id = ensure_folder_hierarchy(&tx, root_id, &root_label, &file.rel_dir)?;
-                    let taken_at = meta.taken_at.unwrap_or_else(|| mtime_to_iso(file.mtime_ms));
 
-                    // If same source_file existed with a modified hash, update it in place
+                    // Date fallback chain: EXIF/QuickTime -> filename pattern -> file mtime
+                    let taken_at = meta
+                        .taken_at
+                        .or_else(|| parse_date_from_filename(&file.filename))
+                        .unwrap_or_else(|| mtime_to_iso(file.mtime_ms));
+
+                    if motion_offset.is_some() {
+                        total_motion_detected += 1;
+                    }
+                    let motion_off_i64 = motion_offset.map(|v| v as i64);
+
                     let existing_at_path: Option<i64> = tx
                         .query_row(
                             "SELECT id FROM media WHERE source_file = ?1",
@@ -407,12 +501,16 @@ where
                             "UPDATE media SET
                                 content_hash = ?1, folder_id = ?2, rel_path = ?3, filename = ?4,
                                 file_size = ?5, mtime_ms = ?6, width = ?7, height = ?8, duration_sec = ?9,
-                                orientation = ?10, taken_at = ?11, camera_make = ?12, camera_model = ?13,
-                                lens_model = ?14, focal_length = ?15, aperture = ?16, shutter_speed = ?17,
-                                iso = ?18, lat = COALESCE(?19, lat), lon = COALESCE(?20, lon),
-                                location_name = COALESCE(?21, location_name), rating = MAX(rating, ?22),
-                                is_offline = 0, is_missing = 0, thumb_file = ?23, updated_at = datetime('now')
-                             WHERE id = ?24",
+                                orientation = ?10, video_rotation = ?11, video_codec = ?12, is_hdr = ?13,
+                                taken_at = ?14, taken_at_utc = ?15, taken_tz_offset = ?16,
+                                camera_make = ?17, camera_model = ?18, lens_model = ?19,
+                                focal_length = ?20, aperture = ?21, shutter_speed = ?22, iso = ?23,
+                                lat = COALESCE(?24, lat), lon = COALESCE(?25, lon),
+                                location_name = COALESCE(?26, location_name), rating = MAX(rating, ?27),
+                                is_offline = 0, is_missing = 0, thumb_file = ?28, thumb_ready = ?29,
+                                content_identifier = ?30, motion_photo_offset = ?31,
+                                updated_at = datetime('now')
+                             WHERE id = ?32",
                             params![
                                 hash,
                                 folder_id,
@@ -424,7 +522,12 @@ where
                                 meta.height,
                                 meta.duration_sec,
                                 meta.orientation,
+                                meta.video_rotation,
+                                meta.video_codec,
+                                if meta.is_hdr { 1 } else { 0 },
                                 taken_at,
+                                meta.taken_at_utc,
+                                meta.taken_tz_offset,
                                 meta.camera_make,
                                 meta.camera_model,
                                 meta.lens_model,
@@ -437,6 +540,9 @@ where
                                 meta.location_name,
                                 meta.rating,
                                 thumb_file,
+                                thumb_ready,
+                                meta.content_identifier,
+                                motion_off_i64,
                                 eid
                             ],
                         )?;
@@ -447,13 +553,17 @@ where
                             "INSERT INTO media (
                                 content_hash, folder_id, rel_path, filename, format, media_type,
                                 file_size, mtime_ms, width, height, duration_sec, orientation,
-                                taken_at, camera_make, camera_model, lens_model, focal_length,
+                                video_rotation, video_codec, is_hdr,
+                                taken_at, taken_at_utc, taken_tz_offset,
+                                camera_make, camera_model, lens_model, focal_length,
                                 aperture, shutter_speed, iso, lat, lon, location_name, rating,
-                                is_missing, is_offline, thumb_file, source_file
+                                is_missing, is_offline, thumb_file, thumb_ready,
+                                content_identifier, motion_photo_offset, source_file
                              ) VALUES (
                                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
-                                ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24,
-                                0, 0, ?25, ?26
+                                ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22,
+                                ?23, ?24, ?25, ?26, ?27, ?28, ?29,
+                                0, 0, ?30, ?31, ?32, ?33, ?34
                              )",
                             params![
                                 hash,
@@ -468,7 +578,12 @@ where
                                 meta.height,
                                 meta.duration_sec,
                                 meta.orientation,
+                                meta.video_rotation,
+                                meta.video_codec,
+                                if meta.is_hdr { 1 } else { 0 },
                                 taken_at,
+                                meta.taken_at_utc,
+                                meta.taken_tz_offset,
                                 meta.camera_make,
                                 meta.camera_model,
                                 meta.lens_model,
@@ -481,6 +596,9 @@ where
                                 meta.location_name,
                                 meta.rating,
                                 thumb_file,
+                                thumb_ready,
+                                meta.content_identifier,
+                                motion_off_i64,
                                 file.abs_str
                             ],
                         )?;
@@ -494,7 +612,6 @@ where
                         total_imported_ratings += 1;
                     }
 
-                    // Import hierarchical & flat tags
                     for tag_path in &meta.tag_paths {
                         let tag_id = ensure_tag_hierarchy(&tx, tag_path)?;
                         let inserted = tx.execute(
@@ -506,7 +623,6 @@ where
                         }
                     }
 
-                    // Import MWG-RS & Microsoft Photo face regions
                     for face in &meta.faces {
                         let (person_id, status, confidence) = if let Some(ref pname) = face.name {
                             let pid = ensure_person(&tx, pname, None)?;
@@ -564,17 +680,25 @@ where
             }
         }
 
-        // 6. Files previously in this reachable root that were not found -> mark OFFLINE (keep metadata + preview!)
+        // 6. Pair iPhone Live Photos (ContentIdentifier first, fallback same basename + same folder)
+        {
+            let mut conn = db.connect()?;
+            let paired = pair_live_photos_for_root(&mut conn, root_id)?;
+            total_live_paired += paired;
+        }
+
+        // 7. Files previously in this ONLINE root that were not found -> mark MISSING (is_missing=1, is_offline=0).
+        // Never auto-deleted; user chooses "Forget missing files" explicitly!
         {
             let mut conn = db.connect()?;
             let tx = conn.transaction()?;
             for existing in existing_by_source.values() {
-                if !seen_media_ids.contains(&existing.id) && !existing.is_offline {
+                if !seen_media_ids.contains(&existing.id) && !existing.is_missing {
                     tx.execute(
-                        "UPDATE media SET is_offline = 1, is_missing = 1, updated_at = datetime('now') WHERE id = ?1",
+                        "UPDATE media SET is_missing = 1, is_offline = 0, updated_at = datetime('now') WHERE id = ?1",
                         params![existing.id],
                     )?;
-                    total_offline += 1;
+                    total_missing += 1;
                 }
             }
             let finished_at = Utc::now().to_rfc3339();
@@ -617,12 +741,127 @@ where
         updated: total_updated,
         moved: total_moved,
         offline: total_offline,
+        missing: total_missing,
         deleted: 0,
         unchanged: total_unchanged,
+        live_photos_paired: total_live_paired,
+        motion_photos_detected: total_motion_detected,
         imported_tags: total_imported_tags,
         imported_ratings: total_imported_ratings,
         imported_faces: total_imported_faces,
         duration_ms: t0.elapsed().as_millis() as u64,
         scanned_at: Utc::now().to_rfc3339(),
     })
+}
+
+/// Pair iPhone Live Photo stills (HEIC/JPG) with their companion MOV clip.
+/// 1) Exact ExifTool `ContentIdentifier` match.
+/// 2) Fallback: identical case-insensitive filename stem in the same folder with short MOV duration (<= 6.5s).
+fn pair_live_photos_for_root(conn: &mut Connection, root_id: i64) -> Result<usize, DbError> {
+    let mut paired_count = 0usize;
+
+    // Pass 1: ContentIdentifier match across the root
+    let cid_pairs: Vec<(i64, i64, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT p.id, v.id, v.source_file
+             FROM media p
+             JOIN folders fp ON p.folder_id = fp.id
+             JOIN media v ON v.content_identifier = p.content_identifier
+             JOIN folders fv ON v.folder_id = fv.id
+             WHERE fp.root_id = ?1 AND fv.root_id = ?1
+               AND p.media_type = 'photo'
+               AND v.media_type = 'video'
+               AND p.content_identifier IS NOT NULL AND p.content_identifier != ''
+               AND (p.live_video_path IS NULL OR v.is_live_companion = 0)",
+        )?;
+        let rows = stmt
+            .query_map(params![root_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+
+    if !cid_pairs.is_empty() {
+        let tx = conn.transaction()?;
+        for (photo_id, video_id, video_path) in cid_pairs {
+            tx.execute(
+                "UPDATE media SET live_video_path = ?1 WHERE id = ?2",
+                params![video_path, photo_id],
+            )?;
+            tx.execute(
+                "UPDATE media SET is_live_companion = 1 WHERE id = ?1",
+                params![video_id],
+            )?;
+            paired_count += 1;
+        }
+        tx.commit()?;
+    }
+
+    // Pass 2: Same folder + same basename fallback for short MOV clips
+    let candidates: Vec<(i64, i64, String, String, String, Option<f64>, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT m.id, m.folder_id, m.filename, m.media_type, m.format, m.duration_sec, m.source_file
+             FROM media m
+             JOIN folders f ON m.folder_id = f.id
+             WHERE f.root_id = ?1
+               AND m.is_live_companion = 0
+               AND m.live_video_path IS NULL
+               AND (m.media_type = 'photo' OR m.format = 'MOV')",
+        )?;
+        let rows = stmt
+            .query_map(params![root_id], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+
+    let mut photos_by_key: HashMap<(i64, String), i64> = HashMap::new();
+    let mut movs_by_key: HashMap<(i64, String), (i64, String)> = HashMap::new();
+
+    for (id, folder_id, filename, media_type, format, duration_sec, source_file) in candidates {
+        let stem = Path::new(&filename)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&filename)
+            .to_ascii_lowercase();
+        let key = (folder_id, stem);
+        if media_type == "photo" && matches!(format.as_str(), "HEIC" | "JPG") {
+            photos_by_key.entry(key).or_insert(id);
+        } else if format == "MOV" && duration_sec.map(|d| d <= 6.5).unwrap_or(true) {
+            movs_by_key.entry(key).or_insert((id, source_file));
+        }
+    }
+
+    let mut fallback_pairs: Vec<(i64, i64, String)> = Vec::new();
+    for (key, photo_id) in photos_by_key {
+        if let Some((video_id, video_path)) = movs_by_key.remove(&key) {
+            fallback_pairs.push((photo_id, video_id, video_path));
+        }
+    }
+
+    if !fallback_pairs.is_empty() {
+        let tx = conn.transaction()?;
+        for (photo_id, video_id, video_path) in fallback_pairs {
+            tx.execute(
+                "UPDATE media SET live_video_path = ?1 WHERE id = ?2",
+                params![video_path, photo_id],
+            )?;
+            tx.execute(
+                "UPDATE media SET is_live_companion = 1 WHERE id = ?1",
+                params![video_id],
+            )?;
+            paired_count += 1;
+        }
+        tx.commit()?;
+    }
+
+    Ok(paired_count)
 }

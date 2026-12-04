@@ -32,6 +32,7 @@ export const FilterBar: React.FC<FilterBarProps> = ({
     filter.mediaType !== 'all' ||
     filter.format !== 'all' ||
     filter.gps !== 'all' ||
+    filter.missingOnly ||
     Boolean(filter.dateFrom) ||
     Boolean(filter.dateTo);
 
@@ -68,18 +69,21 @@ export const FilterBar: React.FC<FilterBarProps> = ({
         <select
           aria-label="Filter by format"
           value={filter.format}
-          onChange={(e) =>
+          onChange={(e) => {
+            const nextFmt = e.target.value as MediaFilter['format'];
             onChangeFilter({
-              format: e.target.value as MediaFilter['format'],
-              mediaType: e.target.value === 'MP4' ? 'video' : 'all',
-            })
-          }
+              format: nextFmt,
+              mediaType: nextFmt === 'MP4' || nextFmt === 'MOV' ? 'video' : 'all',
+            });
+          }}
           className="h-8 rounded-md border border-[#2A2F3A] bg-[#1A1D23] px-2 text-[12px] text-[#D7DBE3] focus:border-[#E5A93B] focus:outline-none"
         >
           <option value="all">All formats</option>
           <option value="JPG">JPG</option>
-          <option value="HEIC">HEIC</option>
+          <option value="HEIC">HEIC / HEIF</option>
+          <option value="PNG">PNG</option>
           <option value="MP4">MP4 Video</option>
+          <option value="MOV">MOV Video</option>
         </select>
 
         <select
