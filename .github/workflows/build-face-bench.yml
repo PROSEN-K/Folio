@@ -1,0 +1,32 @@
+name: Build face benchmark (manual, Windows)
+on: workflow_dispatch
+jobs:
+  bench:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with: { workspaces: "src-tauri -> target" }
+      - name: Build folio-face-bench (release)
+        shell: bash
+        run: |
+          for d in release debug; do mkdir -p "src-tauri/target/$d/build/examples" "src-tauri/target/$d/build/deps" "src-tauri/target/$d/examples" "src-tauri/target/$d/deps"; done
+          cargo build --release --manifest-path src-tauri/Cargo.toml -p folio-core --bin folio-face-bench
+      - name: Download ExifTool (Windows)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $v = (Invoke-WebRequest -Uri "https://exiftool.org/ver.txt" -UseBasicParsing).Content.ToString().Trim()
+          curl.exe -fSL --retry 3 "https://sourceforge.net/projects/exiftool/files/exiftool-${v}_64.zip/download" -o "$env:TEMP\et.zip"
+          Expand-Archive "$env:TEMP\et.zip" "$env:TEMP\et" -Force
+          $r = Get-ChildItem "$env:TEMP\et" -Directory | Select-Object -First 1
+          New-Item -ItemType Directory -Force bench | Out-Null
+          Copy-Item "$($r.FullName)\exiftool(-k).exe" bench\exiftool.exe
+          Copy-Item "$($r.FullName)\exiftool_files" bench\exiftool_files -Recurse
+          Copy-Item src-tauri\target\release\folio-face-bench.exe bench\
+          Copy-Item src-tauri\target\release\*.dll bench\ -ErrorAction SilentlyContinue
+          Copy-Item scripts\run-face-bench.ps1 bench\
+          Get-ChildItem bench | Select-Object Name, Length
+      - uses: actions/upload-artifact@v4
+        with: { name: folio-face-bench-windows, path: bench/*, if-no-files-found: error }
