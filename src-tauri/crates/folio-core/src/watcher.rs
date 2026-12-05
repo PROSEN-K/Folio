@@ -42,7 +42,7 @@ impl RootWatcher {
                                 .map(|ext| {
                                     matches!(
                                         ext.to_ascii_lowercase().as_str(),
-                                        "jpg" | "jpeg" | "heic" | "heif" | "hif" | "png" | "mp4" | "mov"
+                                        "jpg" | "jpeg" | "heic" | "heif" | "hif" | "png" | "mp4" | "mov" | "m4v" | "webp" | "tif" | "tiff"
                                     )
                                 })
                                 .unwrap_or(false)

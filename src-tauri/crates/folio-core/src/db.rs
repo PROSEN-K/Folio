@@ -551,6 +551,27 @@ impl FolioDb {
         Ok(count)
     }
 
+    /// Explicit user action: drop the index entries of the given items, but only those that are
+    /// flagged missing on an online drive. Files on disk are never touched.
+    pub fn forget_media_ids(&self, ids: &[i64]) -> Result<usize, DbError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        let mut n = 0;
+        for chunk in ids.chunks(500) {
+            let ph = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "DELETE FROM media WHERE is_missing = 1 AND is_offline = 0 AND id IN ({})",
+                ph
+            );
+            n += tx.execute(&sql, rusqlite::params_from_iter(chunk.iter()))?;
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+
     /// SQLite-paged media query (LIMIT/OFFSET) so the grid never loads 50k rows into memory at once.
     pub fn query_media(&self, filter: &MediaFilter, lite: bool) -> Result<MediaQueryResult, DbError> {
         let t0 = Instant::now();

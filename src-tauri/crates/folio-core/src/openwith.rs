@@ -16,6 +16,8 @@ pub struct InstalledApp {
     pub name: String,
     /// Full path of the `.app` bundle (macOS) or `.exe` (Windows).
     pub id: String,
+    /// "photo", "video" or "both": which kind of file the app is useful for.
+    pub kind: String,
 }
 
 const KNOWN_APP_HINTS: &[&str] = &[
@@ -39,10 +41,51 @@ const KNOWN_APP_HINTS: &[&str] = &[
     "on1",
 ];
 
+const VIDEO_APP_HINTS: &[&str] = &[
+    "filmcraft",
+    "final cut",
+    "finalcut",
+    "capcut",
+    "davinci",
+    "premiere",
+    "imovie",
+    "quicktime",
+    "vlc",
+    "clipchamp",
+];
+
 /// True for photo-editing / viewing apps worth listing in the "Open with" menu.
 pub fn is_known_photo_app(name: &str) -> bool {
     let n = name.trim().to_ascii_lowercase();
     n == "photos" || n == "preview" || KNOWN_APP_HINTS.iter().any(|h| n.contains(h))
+}
+
+/// Which kind of media an app is useful for: "photo", "video" or "both"; `None` for unknown apps.
+pub fn app_kind(name: &str) -> Option<&'static str> {
+    let n = name.trim().to_ascii_lowercase();
+    if n == "photos" {
+        return Some("both");
+    }
+    if VIDEO_APP_HINTS.iter().any(|h| n.contains(h)) {
+        return Some("video");
+    }
+    if is_known_photo_app(name) {
+        // Premiere is matched above; Lightroom/Photoshop/etc. are photo apps.
+        return Some("photo");
+    }
+    None
+}
+
+/// Keep one entry per app name (case-insensitive), preferring the shortest install path.
+pub fn dedupe_apps(mut apps: Vec<InstalledApp>) -> Vec<InstalledApp> {
+    apps.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then(a.id.len().cmp(&b.id.len()))
+    });
+    apps.dedup_by(|b, a| a.name.eq_ignore_ascii_case(&b.name));
+    apps
 }
 
 /// An app id must be an existing `.app` bundle (macOS) or `.exe` (Windows), or the chooser marker.
@@ -87,14 +130,13 @@ pub fn list_installed_apps() -> Vec<InstalledApp> {
             let path = e.path();
             if path.extension().map(|x| x == "app").unwrap_or(false) {
                 let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                if is_known_photo_app(&name) && !out.iter().any(|a| a.name == name) {
-                    out.push(InstalledApp { name, id: path.to_string_lossy().to_string() });
+                if let Some(kind) = app_kind(&name) {
+                    out.push(InstalledApp { name, id: path.to_string_lossy().to_string(), kind: kind.to_string() });
                 }
             }
         }
     }
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    out
+    dedupe_apps(out)
 }
 
 #[cfg(windows)]
@@ -102,6 +144,7 @@ pub fn list_installed_apps() -> Vec<InstalledApp> {
     const EXE_HINTS: &[&str] = &[
         "photoshop", "lightroom", "photo", "gimp", "paintdotnet", "i_view", "xnview", "acdsee",
         "darktable", "rawtherapee", "captureone", "dxo", "pixelmator", "photocraft", "lightcraft",
+        "filmcraft", "capcut", "davinci", "resolve", "premiere", "vlc", "clipchamp",
     ];
     let mut roots: Vec<PathBuf> = Vec::new();
     for var in ["ProgramFiles", "ProgramFiles(x86)"] {
@@ -110,7 +153,9 @@ pub fn list_installed_apps() -> Vec<InstalledApp> {
         }
     }
     if let Some(v) = std::env::var_os("LOCALAPPDATA") {
-        roots.push(PathBuf::from(v).join("Programs"));
+        let local = PathBuf::from(v);
+        roots.push(local.join("Programs"));
+        roots.push(local); // e.g. %LOCALAPPDATA%\CapCut\Apps\<version>\CapCut.exe
     }
     let mut out: Vec<InstalledApp> = Vec::new();
     for root in roots {
@@ -122,11 +167,11 @@ pub fn list_installed_apps() -> Vec<InstalledApp> {
             }
             let vendor_name = vendor.file_name().to_string_lossy().to_string();
             // Adobe / Affinity / ACD Systems keep apps one level deeper; others are the app dir itself.
-            let candidates: Vec<PathBuf> = if is_known_photo_app(&vendor_name)
+            let candidates: Vec<PathBuf> = if app_kind(&vendor_name).is_some()
                 || ["adobe", "affinity", "acd systems"].contains(&vendor_name.to_ascii_lowercase().as_str())
             {
                 walkdir::WalkDir::new(&vendor_path)
-                    .max_depth(2)
+                    .max_depth(3)
                     .into_iter()
                     .filter_map(Result::ok)
                     .filter(|e| e.file_type().is_file())
@@ -148,17 +193,15 @@ pub fn list_installed_apps() -> Vec<InstalledApp> {
                         .and_then(|p| p.file_name())
                         .map(|s| s.to_string_lossy().to_string())
                         .unwrap_or_default();
-                    let name = if is_known_photo_app(&parent_name) { parent_name } else { vendor_name.clone() };
+                    let name = if app_kind(&parent_name).is_some() { parent_name } else { vendor_name.clone() };
+                    let kind = app_kind(&name).or_else(|| app_kind(&stem)).unwrap_or("both").to_string();
                     let id = exe.to_string_lossy().to_string();
-                    if !out.iter().any(|a| a.id == id) {
-                        out.push(InstalledApp { name, id });
-                    }
+                    out.push(InstalledApp { name, id, kind });
                 }
             }
         }
     }
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    out
+    dedupe_apps(out)
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
@@ -230,6 +273,20 @@ mod tests {
         for n in ["Safari", "Calculator", "Terminal", "Mail"] {
             assert!(!is_known_photo_app(n), "{n}");
         }
+    }
+
+    #[test]
+    fn kinds_and_dedupe() {
+        assert_eq!(app_kind("Photos"), Some("both"));
+        assert_eq!(app_kind("Final Cut Pro"), Some("video"));
+        assert_eq!(app_kind("CapCut"), Some("video"));
+        assert_eq!(app_kind("Adobe Premiere Pro"), Some("video"));
+        assert_eq!(app_kind("Pixelmator Pro"), Some("photo"));
+        assert_eq!(app_kind("Safari"), None);
+        let mk = |n: &str, id: &str| InstalledApp { name: n.into(), id: id.into(), kind: "photo".into() };
+        let out = dedupe_apps(vec![mk("LightCraft", "C:\\a\\b\\LightCraft.exe"), mk("Lightcraft", "C:\\a\\L.exe"), mk("GIMP", "x")]);
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().any(|a| a.id == "C:\\a\\L.exe"));
     }
 
     #[test]

@@ -6,6 +6,8 @@ import {
   assignMediaGps,
   fetchBootstrap,
   fetchMedia,
+  forgetMediaIds,
+  forgetMissingMedia,
   getFaceScanStatus,
   isTauriRuntime,
   pauseFaceScan,
@@ -239,6 +241,10 @@ export default function App() {
     }
   }, [screen, gpsAssignIds, loadMapMedia]);
 
+  const [confirmForget, setConfirmForget] = useState<
+    { ids: number[] | null; count: number; rootId?: number } | null
+  >(null);
+
   const refreshAll = useCallback(async () => {
     await Promise.all([
       loadBootstrap(),
@@ -424,6 +430,7 @@ export default function App() {
         `Scan finished in ${(res.durationMs / 1000).toFixed(2)}s · +${res.added} added, ${res.moved} moved, ${res.offline} offline${extraText}, ${res.unchanged} unchanged`
       );
       await refreshAll();
+      if (res.missing > 0) setConfirmForget({ ids: null, count: res.missing, rootId });
     } catch (err: any) {
       showToast(err?.message || 'Scan failed');
     } finally {
@@ -503,6 +510,36 @@ export default function App() {
         ? `${copiedGpsSource.lat.toFixed(3)}, ${copiedGpsSource.lon.toFixed(3)}`
         : copiedGpsSource.filename)
     : null;
+
+  const doForget = async () => {
+    const c = confirmForget;
+    setConfirmForget(null);
+    if (!c) return;
+    try {
+      const removed = c.ids ? await forgetMediaIds(c.ids) : await forgetMissingMedia(c.rootId);
+      showToast(`Removed ${removed.toLocaleString()} missing file(s) from Folio. Nothing on disk was touched.`);
+      setSelectedIds(new Set());
+      setViewerState(null);
+      await refreshAll();
+    } catch (err: any) {
+      showToast(`Remove failed: ${err?.message ?? err}`);
+    }
+  };
+
+  // Pick up edits made in other apps (PhotoCraft, Photoshop, ...) when Folio gets focus again.
+  const lastFocusScan = useRef(0);
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const onFocus = () => {
+      const now = Date.now();
+      if (now - lastFocusScan.current < 8000) return;
+      lastFocusScan.current = now;
+      // The backend emits scan-complete, which refreshes the grid; errors (scan already running) are fine.
+      triggerRescan().catch(() => {});
+    };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, []);
 
   const openItemMenu = (item: MediaItem, x: number, y: number, openViewer: (() => void) | null) => {
     const targetIds = selectedIds.has(item.id) ? Array.from(selectedIds) : [item.id];
@@ -943,7 +980,48 @@ export default function App() {
           onPasteGps={() => pasteGpsTo(ctxMenu.targetIds)}
           onAssignGps={() => setGpsAssignIds(ctxMenu.targetIds)}
           onNotify={showToast}
+          onForget={() =>
+            setConfirmForget({
+              ids: ctxMenu.targetIds,
+              count: ctxMenu.targetIds.length,
+            })
+          }
         />
+      )}
+
+      {confirmForget && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-[90] flex items-center justify-center bg-black/60"
+        >
+          <div className="w-[420px] rounded-lg border border-[#2A2F3A] bg-[#16181C] p-5 text-[13px] text-[#D7DBE3] shadow-2xl">
+            <div className="mb-2 text-[15px] font-semibold text-white">Remove missing files from Folio?</div>
+            <p className="mb-4 text-[#9AA1AF]">
+              {confirmForget.ids
+                ? 'Selected files that are no longer on disk will be removed from Folio.'
+                : `${confirmForget.count.toLocaleString()} file(s) are no longer on disk and will be removed from Folio.`}{' '}
+              Their ratings, tags and GPS stored in Folio are deleted. Your photos and drives are never touched,
+              and files on offline drives are kept.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                className="rounded border border-[#2A2F3A] px-3 py-1.5 hover:bg-[#22262E]"
+                onClick={() => setConfirmForget(null)}
+              >
+                Keep them
+              </button>
+              <button
+                type="button"
+                className="rounded bg-[#E5A93B] px-3 py-1.5 font-semibold text-[#1B1405]"
+                onClick={doForget}
+              >
+                Remove
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Copied-GPS indicator */}

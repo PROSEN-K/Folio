@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { ChevronRight, ClipboardPaste, Copy, ExternalLink, FolderOpen, MapPin, Maximize2 } from 'lucide-react';
+import { ChevronRight, ClipboardPaste, Copy, ExternalLink, FolderOpen, MapPin, Maximize2, Trash2 } from 'lucide-react';
 import {
   listOpenWithApps,
   openMediaExternal,
@@ -21,6 +21,7 @@ interface ItemContextMenuProps {
   onPasteGps: () => void;
   onAssignGps: () => void;
   onNotify: (message: string) => void;
+  onForget: () => void;
 }
 
 let cachedApps: OpenWithApp[] | null = null;
@@ -40,12 +41,15 @@ export const ItemContextMenu: React.FC<ItemContextMenuProps> = ({
   onPasteGps,
   onAssignGps,
   onNotify,
+  onForget,
 }) => {
   const ref = useRef<HTMLDivElement | null>(null);
   const [pos, setPos] = useState({ left: x, top: y });
   const [showApps, setShowApps] = useState(false);
   const [apps, setApps] = useState<OpenWithApp[] | null>(cachedApps);
   const unavailable = item.is_offline || item.is_missing;
+  const canForget = item.is_missing && !item.is_offline;
+  const visibleApps = (apps ?? []).filter((a) => a.kind === 'both' || a.kind === item.media_type);
   const hasGps = item.lat !== null && item.lon !== null;
 
   useLayoutEffect(() => {
@@ -116,28 +120,27 @@ export const ItemContextMenu: React.FC<ItemContextMenuProps> = ({
       <button
         type="button"
         role="menuitem"
-        disabled={unavailable}
-        className={rowClass}
-        onClick={() => run('Open', () => openMediaExternal(item.id))}
-      >
-        <ExternalLink className="h-3.5 w-3.5" /> Open
-      </button>
-      <button
-        type="button"
-        role="menuitem"
         aria-haspopup="menu"
         aria-expanded={showApps}
         disabled={unavailable}
         className={rowClass}
         onClick={() => setShowApps((v) => !v)}
       >
-        <ExternalLink className="h-3.5 w-3.5 opacity-0" /> Open with
+        <ExternalLink className="h-3.5 w-3.5" /> Open with
         <ChevronRight className={`ml-auto h-3.5 w-3.5 transition-transform ${showApps ? 'rotate-90' : ''}`} />
       </button>
       {showApps && !unavailable && (
         <div className="mb-1 ml-3 border-l border-[#2A2F3A] pl-1.5">
+          <button
+            type="button"
+            role="menuitem"
+            className={rowClass}
+            onClick={() => run('Open', () => openMediaExternal(item.id))}
+          >
+            Default app
+          </button>
           {!apps && <div className="px-2.5 py-1.5 text-[11px] text-[#6E7584]">Looking for apps…</div>}
-          {apps?.map((app) => (
+          {visibleApps.map((app) => (
             <button
               key={app.id}
               type="button"
@@ -149,9 +152,6 @@ export const ItemContextMenu: React.FC<ItemContextMenuProps> = ({
               <span className="truncate">{app.name}</span>
             </button>
           ))}
-          {apps && apps.length === 0 && (
-            <div className="px-2.5 py-1.5 text-[11px] text-[#6E7584]">No known editors found</div>
-          )}
           <button
             type="button"
             role="menuitem"
@@ -163,7 +163,7 @@ export const ItemContextMenu: React.FC<ItemContextMenuProps> = ({
               })
             }
           >
-            Choose another app…
+            Or choose another app…
           </button>
         </div>
       )}
@@ -175,6 +175,17 @@ export const ItemContextMenu: React.FC<ItemContextMenuProps> = ({
       >
         <FolderOpen className="h-3.5 w-3.5" /> Show in folder
       </button>
+      {canForget && (
+        <button
+          type="button"
+          role="menuitem"
+          className={`${rowClass} text-[#F0B35B]`}
+          onClick={() => { onClose(); onForget(); }}
+        >
+          <Trash2 className="h-3.5 w-3.5" />
+          {selectedCount > 1 ? 'Remove missing from Folio…' : 'Remove from Folio…'}
+        </button>
+      )}
 
       <div className="my-1 h-px bg-[#242830]" />
 

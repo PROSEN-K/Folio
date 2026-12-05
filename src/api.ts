@@ -288,6 +288,11 @@ export async function purgeOfflineMedia(rootId?: number): Promise<number> {
   return invoke<number>('purge_offline_media', { rootId: rootId ?? null });
 }
 
+export async function forgetMediaIds(mediaIds: number[]): Promise<number> {
+  if (!isTauriRuntime()) return 0;
+  return invoke<number>('forget_media_ids', { mediaIds });
+}
+
 export async function forgetMissingMedia(rootId?: number): Promise<number> {
   requireTauri();
   return invoke<number>('forget_missing_media', { rootId: rootId ?? null });
@@ -454,6 +459,7 @@ export async function mergePeople(sourcePersonId: number, targetPersonId: number
 export interface OpenWithApp {
   name: string;
   id: string;
+  kind: 'photo' | 'video' | 'both';
 }
 
 export interface GeoHit {

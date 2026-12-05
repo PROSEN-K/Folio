@@ -539,6 +539,11 @@ fn list_open_with_apps() -> Vec<folio_core::openwith::InstalledApp> {
 }
 
 #[tauri::command]
+fn forget_media_ids(state: State<'_, AppState>, media_ids: Vec<i64>) -> Result<usize, String> {
+    state.db.forget_media_ids(&media_ids).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn open_media_external(state: State<'_, AppState>, media_id: i64, app: Option<String>) -> Result<(), String> {
     let info = state
         .db
@@ -1012,6 +1017,7 @@ pub fn run() {
             remove_watched_root,
             purge_offline_media,
             forget_missing_media,
+            forget_media_ids,
             start_thumbnail_worker,
             trigger_rescan,
             set_media_rating,
