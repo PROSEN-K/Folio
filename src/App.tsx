@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Pause, Play } from 'lucide-react';
+import { MapPin, Pause, Play } from 'lucide-react';
 import {
   addTagToMedia,
   addWatchedRoot,
@@ -25,6 +25,7 @@ import { FilterBar } from './components/FilterBar';
 import { GpsAssignModal } from './components/GpsAssignModal';
 import { LibrarySchemaModal } from './components/LibrarySchemaModal';
 import { MapView } from './components/MapView';
+import { ItemContextMenu } from './components/ItemContextMenu';
 import { MediaViewer } from './components/MediaViewer';
 import { PeopleView } from './components/PeopleView';
 import { Sidebar } from './components/Sidebar';
@@ -118,6 +119,13 @@ export default function App() {
   const [showLibraryModal, setShowLibraryModal] = useState(false);
   const [gpsAssignIds, setGpsAssignIds] = useState<number[] | null>(null);
   const [copiedGpsSource, setCopiedGpsSource] = useState<MediaItem | null>(null);
+  const [ctxMenu, setCtxMenu] = useState<{
+    x: number;
+    y: number;
+    item: MediaItem;
+    targetIds: number[];
+    openViewer: (() => void) | null;
+  } | null>(null);
 
   // Background scan, thumbnail pool, & offline face worker progress state
   const [rescanning, setRescanning] = useState(false);
@@ -475,15 +483,31 @@ export default function App() {
     await refreshAll();
   };
 
-  const handlePasteCopiedGps = async () => {
-    if (!copiedGpsSource || selectedIds.size === 0) return;
-    await assignMediaGps({
-      mediaIds: Array.from(selectedIds),
-      copyFromMediaId: copiedGpsSource.id,
-    });
-    showToast(`Copied GPS from ${copiedGpsSource.filename} to ${selectedIds.size} item(s)`);
-    setSelectedIds(new Set());
-    await refreshAll();
+  const pasteGpsTo = async (ids: number[]) => {
+    if (!copiedGpsSource || ids.length === 0) return;
+    try {
+      await assignMediaGps({ mediaIds: ids, copyFromMediaId: copiedGpsSource.id });
+      showToast(`Pasted GPS from ${copiedGpsSource.filename} to ${ids.length} item(s)`);
+      setSelectedIds(new Set());
+      await refreshAll();
+    } catch (err: any) {
+      showToast(`Paste GPS failed: ${err?.message ?? err}`);
+    }
+  };
+
+  const handlePasteCopiedGps = () => pasteGpsTo(Array.from(selectedIds));
+
+  const copiedGpsLabel = copiedGpsSource
+    ? copiedGpsSource.location_name ||
+      (copiedGpsSource.lat !== null && copiedGpsSource.lon !== null
+        ? `${copiedGpsSource.lat.toFixed(3)}, ${copiedGpsSource.lon.toFixed(3)}`
+        : copiedGpsSource.filename)
+    : null;
+
+  const openItemMenu = (item: MediaItem, x: number, y: number, openViewer: (() => void) | null) => {
+    const targetIds = selectedIds.has(item.id) ? Array.from(selectedIds) : [item.id];
+    if (!selectedIds.has(item.id) && openViewer) setSelectedIds(new Set([item.id]));
+    setCtxMenu({ x, y, item, targetIds, openViewer });
   };
 
   const startSlideshow = useCallback(
@@ -794,6 +818,9 @@ export default function App() {
                   setFilter(DEFAULT_FILTER);
                 }}
                 onAddFolder={handlePickAndAddFolder}
+                onItemContextMenu={(item, index, x, y) =>
+                  openItemMenu(item, x, y, () => handleOpenGridItem(index))
+                }
               />
             </>
           )}
@@ -873,8 +900,10 @@ export default function App() {
           onOpenAssignGps={(ids) => setGpsAssignIds(ids)}
           onCopyGpsSource={(m) => {
             setCopiedGpsSource(m);
-            showToast(`Copied GPS from ${m.filename} — select photos to paste`);
+            showToast(`GPS copied from ${m.filename} — select photos and paste`);
           }}
+          copiedGpsId={copiedGpsSource?.id ?? null}
+          onItemContextMenu={(m, x, y) => openItemMenu(m, x, y, null)}
         />
       )}
 
@@ -897,11 +926,59 @@ export default function App() {
         />
       )}
 
+      {/* Right-click menu */}
+      {ctxMenu && (
+        <ItemContextMenu
+          x={ctxMenu.x}
+          y={ctxMenu.y}
+          item={ctxMenu.item}
+          selectedCount={ctxMenu.targetIds.length}
+          copiedGpsLabel={copiedGpsLabel}
+          onClose={() => setCtxMenu(null)}
+          onView={() => ctxMenu.openViewer?.()}
+          onCopyGps={() => {
+            setCopiedGpsSource(ctxMenu.item);
+            showToast(`GPS copied from ${ctxMenu.item.filename} — select photos and paste`);
+          }}
+          onPasteGps={() => pasteGpsTo(ctxMenu.targetIds)}
+          onAssignGps={() => setGpsAssignIds(ctxMenu.targetIds)}
+          onNotify={showToast}
+        />
+      )}
+
+      {/* Copied-GPS indicator */}
+      {copiedGpsSource && copiedGpsLabel && (
+        <div
+          role="status"
+          className="fixed bottom-4 left-4 z-40 flex items-center gap-2 rounded-md border border-[#4ADE80]/50 bg-[#0F2A1A] px-3 py-2 text-[12px] text-[#4ADE80] shadow-xl"
+        >
+          <MapPin className="h-3.5 w-3.5" />
+          <span className="max-w-[220px] truncate">GPS copied: {copiedGpsLabel}</span>
+          <button
+            type="button"
+            disabled={selectedIds.size === 0}
+            onClick={handlePasteCopiedGps}
+            className="rounded bg-[#4ADE80] px-2 py-0.5 font-semibold text-[#0B1F13] disabled:opacity-40"
+          >
+            Paste to {selectedIds.size || 'selected'}
+          </button>
+          <button
+            type="button"
+            aria-label="Clear copied GPS"
+            onClick={() => setCopiedGpsSource(null)}
+            className="rounded px-1 text-[#86EFAC] hover:text-white"
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
       {/* GPS Assign Modal */}
       {gpsAssignIds && (
         <GpsAssignModal
           mediaIds={gpsAssignIds}
           geotaggedMedia={mapMedia.filter((m) => m.lat !== null && m.lon !== null)}
+          copiedGpsSource={copiedGpsSource}
           onClose={() => setGpsAssignIds(null)}
           onSaved={async () => {
             showToast(`Updated GPS for ${gpsAssignIds.length} item(s)`);

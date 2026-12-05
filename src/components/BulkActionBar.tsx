@@ -131,7 +131,7 @@ export const BulkActionBar: React.FC<BulkActionBarProps> = ({
           <button
             type="button"
             onClick={onPasteCopiedGps}
-            className="flex h-8 items-center gap-1.5 rounded-md border border-[#E5A93B]/50 bg-[#E5A93B]/10 px-3 text-[12px] font-medium text-[#E5A93B] transition-colors hover:bg-[#E5A93B]/20 whitespace-nowrap"
+            className="flex h-8 items-center gap-1.5 rounded-md border border-[#4ADE80]/50 bg-[#4ADE80]/10 px-3 text-[12px] font-medium text-[#4ADE80] transition-colors hover:bg-[#4ADE80]/20 whitespace-nowrap"
           >
             <ClipboardPaste className="h-3.5 w-3.5" />
             Paste GPS ({copiedGpsSource.location_name || copiedGpsSource.filename})

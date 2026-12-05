@@ -16,6 +16,7 @@ interface VirtualMediaGridProps {
   onToggleSelect: (id: number, index: number, shiftKey: boolean) => void;
   onClearFilters: () => void;
   onAddFolder: () => void;
+  onItemContextMenu?: (item: MediaItem, index: number, x: number, y: number) => void;
 }
 
 const GAP = 10;
@@ -33,6 +34,7 @@ export const VirtualMediaGrid: React.FC<VirtualMediaGridProps> = ({
   onToggleSelect,
   onClearFilters,
   onAddFolder,
+  onItemContextMenu,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [viewport, setViewport] = useState({ width: 1100, height: 760 });
@@ -216,6 +218,10 @@ export const VirtualMediaGrid: React.FC<VirtualMediaGridProps> = ({
                 }}
                 onPointerDown={() => {
                   if (hasMotion) setActiveMotionId(item.id);
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  onItemContextMenu?.(item, index, e.clientX, e.clientY);
                 }}
                 className={`group overflow-hidden rounded-[6px] bg-[#181B20] transition-[box-shadow] duration-150 ${
                   isSelected

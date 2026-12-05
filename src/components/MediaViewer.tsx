@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import {
+  Check,
   ChevronLeft,
   ChevronRight,
   Copy,
@@ -30,6 +31,8 @@ interface MediaViewerProps {
   onStartSlideshowFromHere: () => void;
   onOpenAssignGps: (mediaIds: number[]) => void;
   onCopyGpsSource: (media: MediaItem) => void;
+  copiedGpsId?: number | null;
+  onItemContextMenu?: (item: MediaItem, x: number, y: number) => void;
 }
 
 const MiniMap: React.FC<{ lat: number; lon: number; label: string | null }> = ({ lat, lon, label }) => {
@@ -88,6 +91,8 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
   onStartSlideshowFromHere,
   onOpenAssignGps,
   onCopyGpsSource,
+  copiedGpsId,
+  onItemContextMenu,
 }) => {
   const baseItem = items[currentIndex];
   const [detailedItem, setDetailedItem] = useState<MediaItem | null>(baseItem ?? null);
@@ -190,6 +195,12 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
       role="dialog"
       aria-modal="true"
       aria-label={`Viewing ${item.filename}`}
+      onContextMenu={(e) => {
+        const tag = (e.target as HTMLElement).tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+        e.preventDefault();
+        onItemContextMenu?.(item, e.clientX, e.clientY);
+      }}
       className="fixed inset-0 z-50 flex flex-col bg-[#08090B] text-[#F3F4F6]"
     >
       {/* Top Viewer Toolbar */}
@@ -644,10 +655,14 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
                       type="button"
                       onClick={() => onCopyGpsSource(item)}
                       title="Copy GPS coordinates to apply to other photos"
-                      className="flex h-7 items-center gap-1 rounded border border-[#2A2F3A] px-2 text-[11px] text-[#C4C9D4] hover:bg-[#22262E] hover:text-white whitespace-nowrap"
+                      className={`flex h-7 items-center gap-1 rounded border px-2 text-[11px] whitespace-nowrap ${
+                        copiedGpsId === item.id
+                          ? 'border-[#4ADE80]/60 bg-[#4ADE80]/15 text-[#4ADE80]'
+                          : 'border-[#2A2F3A] text-[#C4C9D4] hover:bg-[#22262E] hover:text-white'
+                      }`}
                     >
-                      <Copy className="h-3 w-3" />
-                      Copy GPS
+                      {copiedGpsId === item.id ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                      {copiedGpsId === item.id ? 'GPS copied' : 'Copy GPS'}
                     </button>
                   </div>
                 </div>

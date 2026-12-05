@@ -450,3 +450,49 @@ export async function mergePeople(sourcePersonId: number, targetPersonId: number
   requireTauri();
   await invoke('merge_people', { sourcePersonId, targetPersonId });
 }
+
+export interface OpenWithApp {
+  name: string;
+  id: string;
+}
+
+export interface GeoHit {
+  display_name: string;
+  lat: number;
+  lon: number;
+}
+
+/** Marker id understood by the backend: show the Windows "Open with" chooser. */
+export const CHOOSE_APP_ID = '__choose__';
+
+export async function listOpenWithApps(): Promise<OpenWithApp[]> {
+  requireTauri();
+  return invoke<OpenWithApp[]>('list_open_with_apps');
+}
+
+export async function openMediaExternal(mediaId: number, app?: string): Promise<void> {
+  requireTauri();
+  await invoke('open_media_external', { mediaId, app: app ?? null });
+}
+
+export async function revealMediaInFolder(mediaId: number): Promise<void> {
+  requireTauri();
+  await invoke('reveal_media_in_folder', { mediaId });
+}
+
+/** Let the user pick any application (macOS: an .app bundle; Windows: the system chooser). */
+export async function pickOtherApp(): Promise<string | null> {
+  if (isWindowsWebView()) return CHOOSE_APP_ID;
+  const picked = await openNativeDialog({ directory: true, multiple: false, defaultPath: '/Applications' });
+  return typeof picked === 'string' ? picked : null;
+}
+
+export async function geocodeSearch(query: string): Promise<GeoHit[]> {
+  requireTauri();
+  return invoke<GeoHit[]>('geocode_search', { query });
+}
+
+export async function geocodeReverse(lat: number, lon: number): Promise<string | null> {
+  requireTauri();
+  return invoke<string | null>('geocode_reverse', { lat, lon });
+}

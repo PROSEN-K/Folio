@@ -534,6 +534,48 @@ fn handle_folio_protocol(
 }
 
 #[tauri::command]
+fn list_open_with_apps() -> Vec<folio_core::openwith::InstalledApp> {
+    folio_core::openwith::list_installed_apps()
+}
+
+#[tauri::command]
+fn open_media_external(state: State<'_, AppState>, media_id: i64, app: Option<String>) -> Result<(), String> {
+    let info = state
+        .db
+        .get_media_render_info(media_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Media not found".to_string())?;
+    if info.is_offline || info.is_missing {
+        return Err("The file is offline or missing".into());
+    }
+    folio_core::openwith::open_path(&info.source_file, app.as_deref())
+}
+
+#[tauri::command]
+fn reveal_media_in_folder(state: State<'_, AppState>, media_id: i64) -> Result<(), String> {
+    let info = state
+        .db
+        .get_media_render_info(media_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Media not found".to_string())?;
+    folio_core::openwith::reveal_path(&info.source_file)
+}
+
+#[tauri::command]
+async fn geocode_search(query: String) -> Result<Vec<folio_core::geocode::GeoHit>, String> {
+    tauri::async_runtime::spawn_blocking(move || folio_core::geocode::search(&query))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn geocode_reverse(lat: f64, lon: f64) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || folio_core::geocode::reverse(lat, lon))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 fn get_bootstrap(state: State<'_, AppState>) -> Result<BootstrapResponse, String> {
     state.db.bootstrap().map_err(|e| e.to_string())
 }
@@ -959,6 +1001,11 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_bootstrap,
+            list_open_with_apps,
+            open_media_external,
+            reveal_media_in_folder,
+            geocode_search,
+            geocode_reverse,
             query_media,
             get_media_by_id,
             add_watched_root,
