@@ -1,0 +1,11 @@
+SMOKE TEST, not an accuracy benchmark: real run of folio-face-bench.exe (CI build 47535964852) on one Windows PC, 25 mixed photos, no ground-truth file, so no precision/recall figures.
+Folio face benchmark - 2026-12-05T16:34:46 - WIN - image files found: 25 - threshold 0.4
+=== PASS 1: Scan + ExifTool Seed Import ===
+SCAN: added=25 imported_faces=0 elapsed_ms=548
+=== PASS 2: Generate 256px + 1024px Orientation-Corrected Previews ===
+THUMBS: total=25 succeeded=25 failed=0 elapsed_ms=11006
+=== PASS 3: Offline Face Detection (YuNet) + Alignment + SFace Embeddings (threshold=0.40) ===
+  [faces] scanned=25/25 faces_found=28 seeded=0 speed=12.3 photos/sec
+FACE SCAN RESULT: photos_scanned=25 elapsed_sec=2.08 photos_per_sec=12.01 seeded_imported=0 new_faces_found=28 suggestions_made=0 unknown_clusters=6 (multi_face_clusters=4)
+DB SIZE AFTER FACE SCAN: 192512 bytes (188.00 KB / 0.18 MB) | people=0 pending_review=28
+RESCAN SKIP CHECK: scanned=0 elapsed_ms=686

@@ -31,6 +31,6 @@ $count = (Get-ChildItem -Path $PhotoFolder -Recurse -File -Include *.jpg,*.jpeg,
 $log = Join-Path $here "BENCHMARK_FACES.log"
 $bench = @((Join-Path $here "folio-face-bench.exe"), $PhotoFolder, $data, "--threshold", $Threshold)
 if ($GroundTruth) { $bench += @("--ground-truth", $GroundTruth) }
-"Folio face benchmark - $(Get-Date -Format s) - $env:COMPUTERNAME - image files found: $count - threshold $Threshold" | Tee-Object -FilePath $log
-& $bench[0] $bench[1..($bench.Count - 1)] 2>&1 | Tee-Object -FilePath $log -Append
+"Folio face benchmark - $(Get-Date -Format s) - $env:COMPUTERNAME - image files found: $count - threshold $Threshold" | Out-File -FilePath $log -Encoding utf8
+& $bench[0] $bench[1..($bench.Count - 1)] 2>&1 | Out-File -FilePath $log -Encoding utf8 -Append
 Write-Host "Log written to $log"
