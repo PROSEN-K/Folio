@@ -60,17 +60,26 @@ TASK A: natural-language photo search and automatic tagging ("beach, sunset, tab
 Goal: the user types or picks plain words and Folio finds matching photos, and can optionally add automatic suggested
 tags. It must stay an OPTIONAL, separately downloaded feature so the base installer does not grow.
 
-1. LICENCE AUDIT FIRST (blocking). For each candidate, give: code licence, WEIGHT licence, training-data licensing
-   concerns, official ONNX availability or a verified export route, file sizes (fp32/fp16/int8), languages
-   supported, and a verdict "usable commercially: yes / no / unverified". Candidates to check at minimum:
-   OpenAI CLIP (ViT-B/32), OpenCLIP / LAION models, Google SigLIP and SigLIP 2, Apple MobileCLIP / MobileCLIP2,
-   Microsoft or other small image-text models, multilingual CLIP variants (a French-speaking user may type French),
-   and any small image-tagging model (e.g. RAM / Tag2Text style) with a permissive licence. Also check the tokenizer
-   licence and the licence of ONNX Runtime execution providers (CoreML on macOS, DirectML on Windows, CPU fallback).
-   Reject anything whose weights are research-only or non-commercial, and say so plainly.
-2. RECOMMEND one model and quantisation that fits: download <= ~150 MB if possible, <= ~400 MB RAM while indexing,
-   good accuracy on everyday family photos (people, food, beach, snow, pets, documents), and ideally French + English
-   text queries. Explain the trade-off against the next best option in 3 lines.
+1. LICENCE AUDIT IS DONE (a previous research pass; re-verify only the points marked below). Findings:
+   - Apple MobileCLIP / MobileCLIP2: weights are under Apple's research-only model licence -> EXCLUDED.
+   - OpenAI CLIP ViT-B/32 and OpenCLIP: MIT, English-only, but trained on web-scraped data (dataset caveats).
+   - Google SigLIP 2 base (google/siglip2-base-patch16-224): model card says Apache-2.0, multilingual (French + English
+     in one embedding space). Community ONNX conversions exist (onnx-community/siglip2-base-patch16-224-ONNX), but they
+     are not official and the full-precision text tower is large (the text.onnx.data is about 1.1 GB because of the
+     big multilingual vocabulary), the vision tower about 370 MB.
+   - Open points you MUST verify from primary sources and report: (a) the licence of the tokenizer files shipped with
+     SigLIP 2 (Gemma-based sentencepiece) and whether Folio may redistribute them, (b) the exact licence text on the
+     google/siglip2-base-patch16-224 model card and whether it applies to the ONNX conversions, (c) any usage
+     restrictions in the WebLI training-data statement.
+2. DECISION TO MAKE: my default is SigLIP 2 base patch16-224, but the download looks too big for a "superlight"
+   optional pack. Decide between: (A) SigLIP 2 base int8/q8 (both towers); (B) SigLIP 2 base with a pruned vocabulary or
+   a smaller text tower if that can be done legally and reproducibly; (C) OpenAI CLIP ViT-B/32 int8 (about 150 MB,
+   English only) plus a bundled French<->English dictionary for the label bank and a note that free French queries are
+   limited; (D) another permissively licensed multilingual model you find. Give the real download size, RAM, and
+   accuracy trade-off for each, then recommend ONE. If you recommend a custom ONNX export or quantisation, give the exact
+   reproducible commands (Python, optimum/onnxruntime quantization), the output file names and the sizes you expect,
+   and say who hosts the files (a Folio-owned GitHub release is preferred over a third-party Hugging Face repo, with
+   SHA-256 checksums).
 3. DESIGN the feature for Folio:
    - Indexing: embed the existing 256 px or 1024 px thumbnail (never the original) once per photo, in the background,
      pausable with visible progress, skipping already-indexed photos (store model id/version per row so a model change

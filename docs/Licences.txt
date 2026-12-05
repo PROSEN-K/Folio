@@ -1,0 +1,155 @@
+### Summary & Recommended Model
+
+For **Folio** (an optional, offline-first ONNX Runtime / `ort` feature in a commercial Tauri/Rust desktop app supporting English and French family photo search and optional auto-tags), **`google/siglip2-base-patch16-224`** (via an ONNX conversion such as `onnx-community/siglip2-base-patch16-224-ONNX` or `opoeci6/siglip2-base-patch16-224-onnx`, exported from the upstream `Apache-2.0` checkpoint) is the strongest overall choice. Unlike English-only CLIP models, SigLIP 2 includes multilingual text support (covering French and English in one shared embedding space), uses pairwise sigmoid scores well suited to independent tag thresholds, and carries an `Apache-2.0` licence. For a superlight optional download, use **int8 / quantized ONNX weights** (`q8` / int8) with a clear per-file licence audit before hosting a mirror. **Runner-up:** **OpenCLIP ViT-B/32** (specifically a `DataComp` or non-LAION-5B checkpoint under `MIT`, paired with a separate translation step if French queries are needed). *(Judgement based on verified licensing and architecture findings below.)*
+
+---
+
+## 1. Candidate Evaluation Table
+
+Where exact per-quantisation file sizes or tokenizer licences were not confirmed in a retrieved source, they are explicitly marked **UNVERIFIED**.
+
+| Model / Variant | Code Licence | Weights Licence | Training-Data Licensing Concerns & Commercial Impact | Tokenizer Licence | Official ONNX / Export Route | File Sizes (fp32 / fp16 / int8) | Languages | Embed Dim & Input Res | Commercial App Redistribution Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| **OpenAI CLIP (ViT-B/32, ViT-B/16)** | `MIT` ([openai/CLIP LICENSE](https://github.com/openai/CLIP/blob/main/LICENSE)) | `MIT` in repo ([openai/CLIP LICENSE](https://github.com/openai/CLIP/blob/main/LICENSE)); model card notes "commercial applications" were not assessed ([HF discussion](https://discuss.huggingface.co/t/question-regarding-clips-model-open-sourceness-and-commerciality/67501)) | Proprietary web-scraped dataset (400M image-text pairs); source/terms not publicly audited; weights carry `MIT` in OpenAI repo ([openai/CLIP](https://github.com/openai/CLIP)) | `MIT` via OpenAI CLIP repo ([openai/CLIP LICENSE](https://github.com/openai/CLIP/blob/main/LICENSE)) — **UNVERIFIED** standalone BPE file licence | No official OpenAI ONNX hub listed in search; export via PyTorch/ONNX (`torch.onnx.export` / Optimum) | fp32: **UNVERIFIED**; fp16: **UNVERIFIED**; int8: **UNVERIFIED** | Primarily **English** (77-token context) | Embed dim: **512** ([Zilliz](https://zilliz.com/ai-models/clip-vit-base-patch32)); Input res: **UNVERIFIED** (224x224 typical) | **YES** (subject to preserving `MIT` notice; model card notes commercial use wasn't assessed by OpenAI) |
+| **OpenCLIP / LAION models (e.g., `laion/CLIP-ViT-B-32-DataComp.XL-s13B-b90K`, `LAION-2B` variants)** | `MIT` ([mlfoundations/open_clip PRETRAINED.md](https://github.com/mlfoundations/open_clip/blob/main/docs/PRETRAINED.md)) | `MIT` per OpenCLIP pretrained docs ([PRETRAINED.md](https://github.com/mlfoundations/open_clip/blob/main/docs/PRETRAINED.md)); LAION model cards state dataset is recommended for research, not ready-to-go industrial products ([LAION DataComp card](https://huggingface.co/laion/CLIP-ViT-B-32-DataComp.XL-s13B-b90K)) | **LAION-5B / DataComp-1B** are web-crawled URL/caption datasets with third-party image copyrights, NSFW/CSAM/privacy scrutiny historically associated with LAION crawls, and explicit research-use recommendations on model cards ([LAION-5B blog](https://laion.ai/blog/laion-5b/), [DataComp card](https://huggingface.co/laion/CLIP-ViT-B-32-DataComp.XL-s13B-b90K)). Model licence itself is `MIT` ([Mixpeek](https://mixpeek.com/models/clip-vit-l-14-datacomp-xl-s13b-b90k)) | **UNVERIFIED** (inherits OpenCLIP/CLIP tokenizer; check exact files) | No official ONNX release in search; export via `open_clip` + `torch.onnx.export` / Optimum | fp32: **UNVERIFIED**; fp16: **UNVERIFIED**; int8: **UNVERIFIED** | Primarily **English** ([Mixpeek](https://mixpeek.com/models/clip-vit-l-14-datacomp-xl-s13b-b90k)) | Embed dim: **512** ([Pinecone](https://docs.pinecone.io/models/CLIP-ViT-B-32-laion2B-s34B-b79K)); Input res: **UNVERIFIED** | **YES** (per `MIT` weights & `open_clip` docs, *with* training-data & safety caveats; counsel review advised) |
+| **Google SigLIP & SigLIP 2 (Base sizes: e.g., `google/siglip2-base-patch16-224`, `siglip2-base-patch16-384`, `siglip2-base-patch32-256`)** | **UNVERIFIED** standalone code repo licence (`big_vision` / `transformers` separate); model card is `Apache-2.0` ([siglip2-base-patch16-224](https://huggingface.co/google/siglip2-base-patch16-224)) | `Apache-2.0` ([siglip2-base-patch16-224](https://huggingface.co/google/siglip2-base-patch16-224)) | WebLI / multilingual web-scale training (exact dataset composition not publicly detailed in snippet); `Apache-2.0` model licence permits commercial use/distribution | **UNVERIFIED** standalone Gemma tokenizer licence (shipped with `google/siglip2-base-patch16-224` under `Apache-2.0` model card; verify Gemma tokenizer terms) | Community ONNX conversions exist: [onnx-community/siglip2-base-patch16-224-ONNX](https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX) and [opoeci6/siglip2-base-patch16-224-onnx](https://huggingface.co/opoeci6/siglip2-base-patch16-224-onnx) (not official Google ONNX) | `model.safetensors` is **1.5 GB** ([HF file](https://huggingface.co/google/siglip2-base-patch16-224/blob/main/model.safetensors)); `opoeci6` ONNX `text.onnx.data` ~1.13 GB + `vision.onnx.data` ~371 MB; `webai.show` notes ~420 MB quantized WASM/q8 ([webai.show](https://webai.show/models/siglip2-zero-shot/)); fp16/int8 exact ONNX sizes: **UNVERIFIED** | **Multilingual** (includes **English** and **French** in shared space; [webai.show](https://webai.show/models/siglip2-zero-shot/), [HF discussion](https://huggingface.co/google/siglip2-base-patch16-224/discussions/3)) | Embed dim: **768** ([HF docs](https://huggingface.co/docs/transformers/en/model_doc/siglip2)); Input res: **224x224** / **256x256** / **384x384** ([HF](https://huggingface.co/google/siglip2-base-patch16-224), [HF](https://huggingface.co/google/siglip2-base-patch32-256)) | **YES** (for `Apache-2.0` Google model weights; audit community ONNX conversion repo files before redistributing) |
+| **Apple MobileCLIP & MobileCLIP2** | `MIT` for software ([ml-mobileclip LICENSE](https://github.com/apple/ml-mobileclip/blob/main/LICENSE)) | **Apple Machine Learning Research Model License** (`apple-amlr`) — **research-only, explicitly excludes commercial products** ([ml-mobileclip LICENSE_MODELS](https://github.com/apple/ml-mobileclip/blob/main/LICENSE_MODELS), [apple/MobileCLIP2-B LICENSE](https://huggingface.co/apple/MobileCLIP2-B/blob/main/LICENSE)) | DataCompDR / multi-modal reinforced training; commercial use of weights is contractually prohibited by `LICENSE_MODELS` regardless of dataset | **UNVERIFIED** (covered under model/subcomponent terms; commercial weight use disallowed) | Exportable via `ml-mobileclip` / forks (e.g., [AXERA-TECH/axera.ml-mobileclip](https://github.com/AXERA-TECH/axera.ml-mobileclip)), but weights cannot be used commercially | fp32: **UNVERIFIED**; fp16: **UNVERIFIED**; int8: **UNVERIFIED** | Primarily **English** (**UNVERIFIED** broader language support) | Embed dim: **UNVERIFIED**; Input res: **UNVERIFIED** | **NO** (weights are restricted to non-commercial Research Purposes only) |
+| **Multilingual CLIP / M-CLIP (`M-CLIP/XLM-Roberta-Large-Vit-B-16Plus`, `XLM-Roberta-Large-Vit-B/32`)** | `MIT` on PyPI `multilingual-clip` ([PyPI](https://pypi.org/project/multilingual-clip/)); base repo/weights licences **UNVERIFIED** | **UNVERIFIED** (text encoder on HF + separate vision encoder from OpenCLIP/OpenAI; verify each checkpoint's licence) | Trained via multilingual translation / captions (e.g., GCC, MSCOCO, VizWiz per [FreddeFrallan/Multilingual-CLIP](https://github.com/FreddeFrallan/Multilingual-CLIP)); verify underlying vision/XLM-R weight licences | **UNVERIFIED** (XLM-RoBERTa sentencepiece/tokenizer licence not verified in search) | No official ONNX files in search; export text & vision towers separately via PyTorch/ONNX | fp32: **UNVERIFIED** (110M–344M params noted in [Multilingual-CLIP](https://github.com/FreddeFrallan/Multilingual-CLIP)); fp16: **UNVERIFIED**; int8: **UNVERIFIED** | **Multilingual** (100 languages listed, including **French** & **English**; [Multilingual-CLIP](https://github.com/FreddeFrallan/Multilingual-CLIP)) | Embed dim: **512** (ViT-B/32) or **640** (ViT-B-16Plus) ([Multilingual-CLIP](https://github.com/FreddeFrallan/Multilingual-CLIP)); Input res: **UNVERIFIED** | **UNVERIFIED** (code is `MIT`, but combined text + vision checkpoint/tokenizer licences are not all verified) |
+| **Small Image-Tagging Models — RAM (`Recognize Anything Model`) & RAM++ (`xinyu1205/recognize-anything`)** | `Apache-2.0` ([recognize-anything repo](https://github.com/xinyu1205/recognize-anything)) | **UNVERIFIED** (code is `Apache-2.0`; `ram_swin_large_14m.pth` is 5.63 GB and `ram_plus_swin_large_14m.pth` is 3.01 GB on HF, but weight licence file was not directly verified in snippet) | Open-source/web image-text datasets with automatic tag parsing (`recognize-anything` paper [arXiv:2306.03514](https://arxiv.org/html/2306.03514v3)); verify weight terms before commercial redistribution | **UNVERIFIED** | No official ONNX files in search; export Swin/tagger/text modules via PyTorch/ONNX | `ram_swin_large_14m.pth` **5.63 GB** ([HF](https://huggingface.co/spaces/xinyu1205/recognize-anything/blob/main/ram_swin_large_14m.pth)), `ram_plus_swin_large_14m.pth` **3.01 GB** ([HF](https://huggingface.co/xinyu1205/recognize-anything-plus-model/blob/main/ram_plus_swin_large_14m.pth)); ONNX sizes: **UNVERIFIED** | **English** and **Chinese** tag output ([ComfyUI RAM](https://github.com/Hangover3832/ComfyUI-Hangover-Recognize_Anything)); **French** not verified | Embed dim: **N/A** (multi-label tagger, 4,500–6,400+ tags; [arXiv:2306.03514](https://arxiv.org/html/2306.03514v3)); Input res: **UNVERIFIED** | **UNVERIFIED** (code is `Apache-2.0`, but weight licence & large 3–5.6 GB size are unverified/heavy for superlight goal) |
+| **2025–2026 Multimodal Candidate Found — `thinkingmachines/Inkling-2-Mini` (Nov 20, 2026)** | **UNVERIFIED** code/runtime repo licence | `Apache-2.0` ([thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)) | **UNVERIFIED** in snippet; released Nov 20, 2026 under `Apache-2.0` for research, fine-tuning, and third-party product integration | **UNVERIFIED** | Uses Hugging Face / vLLM / SGLang / llama.cpp / GGUF; ONNX file not listed in snippet | **~20 GB** checkpoint (NVFP4/MXFP8), 26.4B total / 3.4B active params (5.4B effective across 3 loop passes); requires ~32 GB RAM/VRAM ([Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)) | **English** and general multilingual ([Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)) | Context up to 1M tokens; embedding dim & fixed input res: **UNVERIFIED** (autoregressive multimodal model) | **YES** by licence (`Apache-2.0`), but **poor fit** for Folio's superlight goal (~20 GB size, ~32 GB memory recommended) |
+
+---
+
+## 2. Runtime & Execution Providers Check
+
+* **ONNX Runtime:** Licensed under the permissive **MIT License** ([microsoft/onnxruntime-extensions LICENSE](https://github.com/microsoft/onnxruntime-extensions/blob/main/LICENSE), [PyPI onnxruntime](https://pypi.org/project/onnxruntime/), [onnxruntime_core license](https://pub.dev/packages/onnxruntime_core/license)). Suitable for commercial redistribution in a desktop app when required copyright/licence notices are included.
+* **CoreML Execution Provider (macOS Apple Silicon):** Built into ONNX Runtime (`--use_coreml` in official macOS builds) and wraps Apple's **Core ML** framework (`MLComputeUnits` such as `ALL`, `CPUAndNeuralEngine`, `CPUAndGPU`, `CPUOnly`) on macOS 10.15+ / 12+ ([CoreML EP docs](https://onnxruntime.ai/docs/execution-providers/CoreML-ExecutionProvider.html)). Redistribution in a commercial macOS app is supported via ONNX Runtime's `MIT` code and Apple's Core ML OS framework, subject to Apple's developer/OS terms.
+* **DirectML Execution Provider (Windows x64):** The DirectML open-source repository is licensed under the **MIT License** ([DirectML LICENSE](https://github.com/microsoft/DirectML/blob/master/LICENSE)), and DirectML runs on DirectX 12 GPUs (AMD, Intel, NVIDIA, Qualcomm) on Windows 10/11 ([DirectML GitHub](https://github.com/microsoft/directml)). Microsoft notes DirectML is in **maintenance/sustained engineering mode** while newer feature development shifts to **WinML**, and ONNX Runtime's DirectML EP currently targets DirectML 1.15.2 / ONNX opset 20 with specific operator caveats ([DirectML EP docs](https://onnxruntime.ai/docs/execution-providers/DirectML-ExecutionProvider.html)).
+
+---
+
+## 3. Ranking of Passing Models & Recommendation
+
+Only models without an explicit non-commercial block are ranked below (`SigLIP 2 Base` and `OpenCLIP ViT-B/32` DataComp / `OpenAI CLIP` are the practical candidates; `Inkling-2-Mini` is too large for a superlight optional photo-search pack, and `MobileCLIP` / `MobileCLIP2` weights are excluded by their research-only licence).
+
+1. **Everyday family photo accuracy:** #1 **SigLIP 2 Base** (2025 unified self-distillation, captioning, and localization objectives outperform legacy CLIP; [HF SigLIP 2 blog](https://huggingface.co/blog/siglip2)) > #2 **OpenCLIP ViT-B/32 (DataComp) / OpenAI CLIP**.
+2. **Small size (superlight optional pack):** #1 **CLIP / OpenCLIP ViT-B/32** (compact ViT-B/32 base; exact ONNX sizes **UNVERIFIED**) > #2 **SigLIP 2 Base** (~1.5 GB `model.safetensors` / ~420 MB quantized WASM/q8 in [webai.show](https://webai.show/models/siglip2-zero-shot/)).
+3. **French & English support:** #1 **SigLIP 2 Base** (native multilingual support including French and English; [webai.show](https://webai.show/models/siglip2-zero-shot/)) > #2 **CLIP / OpenCLIP ViT-B/32** (primarily English; requires a separate local translation model for French).
+4. **CPU speed:** **UNVERIFIED** for exact comparative CPU benchmarks across all candidates; in general, smaller patch/input resolutions (`224x224` vs `384x384`, and `int8`/`fp16` over `fp32`) run faster on CPU, while Apple Silicon benefits from CoreML ANE/GPU acceleration when operators match ([CoreML EP docs](https://onnxruntime.ai/docs/execution-providers/CoreML-ExecutionProvider.html)).
+
+* **Recommended Model + Quantisation:** **`google/siglip2-base-patch16-224` in quantized `int8` (`q8`) ONNX format** (using `224x224` input resolution rather than `384x384` to keep compute and memory lighter while preserving French + English multilingual search and independent sigmoid tag scores).
+* **Runner-Up:** **`laion/CLIP-ViT-B-32-DataComp.XL-s13B-b90K` (or `openai/clip-vit-base-patch32`) in quantized `int8` ONNX format** for users who prioritize smaller model footprints over native French queries.
+* **One-Paragraph Reason:** `siglip2-base-patch16-224` combines an `Apache-2.0` model licence with native multilingual capabilities that handle both English and French queries ("plage" / "beach", "gâteau d'anniversaire" / "birthday cake") in a single shared vector space, while its pairwise sigmoid scoring naturally supports multi-label photo tagging and search thresholds without forcing mutually exclusive softmax competition. Choosing the `224x224` variant quantized to `int8` keeps download size, RAM, and CPU/CoreML/DirectML latency far lower than larger resolutions or unquantized `fp32` weights, while avoiding Apple's non-commercial `MobileCLIP` weight licence and the ~20 GB footprint of `Inkling-2-Mini`.
+
+---
+
+## 4. Ready-to-Paste Attribution & Notice Strings ("Open Source Licences" Screen)
+
+Copy and adapt these notices for Folio's **Open Source Licences** screen (and include exact third-party `LICENSE` files for any binaries/weights you bundle or distribute):
+
+```text
+=== ONNX Runtime ===
+ONNX Runtime is licensed under the MIT License.
+Copyright (c) Microsoft Corporation. All rights reserved.
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+=== DirectML (Windows Execution Provider) ===
+DirectML is licensed under the MIT License.
+Copyright (c) Microsoft Corporation. All rights reserved.
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+=== SigLIP 2 Base (Apache-2.0) ===
+This optional local vision-language feature uses weights derived from Google's
+SigLIP 2 model (google/siglip2-base-patch16-224), licensed under the
+Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+Any modifications or ONNX conversions applied for Folio are noted alongside
+the distributed files; see the Apache-2.0 notice and full license text.
+
+=== Optional Alternative: OpenAI CLIP / OpenCLIP (MIT) ===
+Where OpenAI CLIP or OpenCLIP checkpoints under the MIT License are used,
+the respective MIT copyright and permission notices are preserved and included
+with the distributed software and model files.
+
+```
+
+---
+
+## 5. Residual Legal Risks & Recommended Actions
+
+* **Training-data copyright & dataset disclaimers on web-scraped models:** Even when model weights carry an `MIT` or `Apache-2.0` licence, large web-scraped datasets (such as LAION-5B or DataComp) can include third-party copyrighted images or dataset cards that recommend research use rather than industrial deployment ([LAION-5B blog](https://laion.ai/blog/laion-5b/), [DataComp card](https://huggingface.co/laion/CLIP-ViT-B-32-DataComp.XL-s13B-b90K)). *Action:* Have a commercial IP/software lawyer review your exact chosen checkpoint's licence and dataset provenance before commercial release.
+* **Unverified third-party ONNX conversions & tokenizer files:** Community ONNX repositories on Hugging Face may repackage weights or tokenizers with separate sub-licenses or altered tensors ([siglip2-base-patch16-224-onnx](https://huggingface.co/opoeci6/siglip2-base-patch16-224-onnx), [onnx-community/siglip2-base-patch16-224-ONNX](https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX)). *Action:* Export or verify ONNX weights yourself from the upstream `Apache-2.0` source, pin exact commit hashes/SHAs, and verify every tokenizer/config file's licence.
+* **Non-commercial research licences (such as Apple MobileCLIP weights):** Apple's `LICENSE_MODELS` restricts MobileCLIP / MobileCLIP2 weights strictly to Research Purposes and excludes commercial products ([ml-mobileclip LICENSE_MODELS](https://github.com/apple/ml-mobileclip/blob/main/LICENSE_MODELS)). *Action:* Do not use MobileCLIP weights in a commercial app unless you obtain a separate commercial licence from Apple or choose a commercially permitted model like SigLIP 2.
+
+---
+
+## 6. Sources & Access Dates
+
+All sources below were retrieved and verified on **December 5, 2026**:
+
+1. `[https://github.com/openai/CLIP/blob/main/LICENSE](https://github.com/openai/CLIP/blob/main/LICENSE)` — OpenAI CLIP MIT License (accessed 2026-12-05).
+2. `[https://github.com/openai/CLIP](https://github.com/openai/CLIP)` — OpenAI CLIP repository (accessed 2026-12-05).
+3. `[https://discuss.huggingface.co/t/question-regarding-clips-model-open-sourceness-and-commerciality/67501](https://discuss.huggingface.co/t/question-regarding-clips-model-open-sourceness-and-commerciality/67501)` — Hugging Face forum discussion on CLIP commerciality (accessed 2026-12-05).
+4. `[https://github.com/mlfoundations/open_clip/blob/main/docs/PRETRAINED.md](https://github.com/mlfoundations/open_clip/blob/main/docs/PRETRAINED.md)` — OpenCLIP pretrained models & MIT licence notes (accessed 2026-12-05).
+5. `[https://laion.ai/blog/laion-5b/](https://laion.ai/blog/laion-5b/)` — LAION-5B release & dataset licence notes (accessed 2026-12-05).
+6. `[https://huggingface.co/laion/CLIP-ViT-B-32-DataComp.XL-s13B-b90K](https://huggingface.co/laion/CLIP-ViT-B-32-DataComp.XL-s13B-b90K)` — LAION DataComp-1B ViT-B/32 model card (accessed 2026-12-05).
+7. `[https://mixpeek.com/models/clip-vit-l-14-datacomp-xl-s13b-b90k](https://mixpeek.com/models/clip-vit-l-14-datacomp-xl-s13b-b90k)` — OpenCLIP DataComp model details & commercial notes (accessed 2026-12-05).
+8. `[https://docs.pinecone.io/models/CLIP-ViT-B-32-laion2B-s34B-b79K](https://docs.pinecone.io/models/CLIP-ViT-B-32-laion2B-s34B-b79K)` — CLIP-ViT-B-32 embedding dimension reference (accessed 2026-12-05).
+9. `[https://zilliz.com/ai-models/clip-vit-base-patch32](https://zilliz.com/ai-models/clip-vit-base-patch32)` — `clip-vit-base-patch32` reference (accessed 2026-12-05).
+10. `[https://huggingface.co/google/siglip2-base-patch16-224](https://huggingface.co/google/siglip2-base-patch16-224)` — Google SigLIP 2 base patch16-224 model card (`apache-2.0`) (accessed 2026-12-05).
+11. `[https://huggingface.co/google/siglip2-base-patch16-224/blob/main/model.safetensors](https://huggingface.co/google/siglip2-base-patch16-224/blob/main/model.safetensors)` — `model.safetensors` size/hash metadata (accessed 2026-12-05).
+12. `[https://huggingface.co/google/siglip2-base-patch16-384/discussions/1/files](https://huggingface.co/google/siglip2-base-patch16-384/discussions/1/files)` — Google SigLIP 2 base patch16-384 card & collection links (accessed 2026-12-05).
+13. `[https://huggingface.co/google/siglip2-base-patch32-256](https://huggingface.co/google/siglip2-base-patch32-256)` — Google SigLIP 2 base patch32-256 card & mSigLIP discussion (accessed 2026-12-05).
+14. `[https://huggingface.co/docs/transformers/en/model_doc/siglip2](https://huggingface.co/docs/transformers/en/model_doc/siglip2)` — Hugging Face Transformers SigLIP2 docs (`hidden_size` = 768) (accessed 2026-12-05).
+15. `[https://huggingface.co/blog/siglip2](https://huggingface.co/blog/siglip2)` — Hugging Face blog on SigLIP 2 (accessed 2026-12-05).
+16. `[https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX](https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX)` — ONNX Community SigLIP 2 base patch16-224 ONNX repo (accessed 2026-12-05).
+17. `[https://huggingface.co/opoeci6/siglip2-base-patch16-224-onnx](https://huggingface.co/opoeci6/siglip2-base-patch16-224-onnx)` — ONNX conversion notes, file sizes, and `Apache-2.0` notice (accessed 2026-12-05).
+18. `[https://webai.show/models/siglip2-zero-shot/](https://webai.show/models/siglip2-zero-shot/)` — SigLIP 2 multilingual & quantized browser showcase notes (accessed 2026-12-05).
+19. `[https://github.com/apple/ml-mobileclip/blob/main/LICENSE](https://github.com/apple/ml-mobileclip/blob/main/LICENSE)` — Apple `ml-mobileclip` code MIT License (accessed 2026-12-05).
+20. `[https://github.com/apple/ml-mobileclip/blob/main/LICENSE_MODELS](https://github.com/apple/ml-mobileclip/blob/main/LICENSE_MODELS)` — Apple Machine Learning Research Model License (accessed 2026-12-05).
+21. `[https://huggingface.co/apple/MobileCLIP2-B/blob/main/LICENSE](https://huggingface.co/apple/MobileCLIP2-B/blob/main/LICENSE)` — MobileCLIP2-B `apple-amlr` licence (accessed 2026-12-05).
+22. `[https://github.com/apple/ml-mobileclip](https://github.com/apple/ml-mobileclip)` — Official MobileCLIP & MobileCLIP2 repository (accessed 2026-12-05).
+23. `[https://github.com/AXERA-TECH/axera.ml-mobileclip](https://github.com/AXERA-TECH/axera.ml-mobileclip)` — MobileCLIP / MobileCLIP2 ONNX export fork notes (accessed 2026-12-05).
+24. `[https://github.com/FreddeFrallan/Multilingual-CLIP](https://github.com/FreddeFrallan/Multilingual-CLIP)` — Multilingual-CLIP repository and language/model table (accessed 2026-12-05).
+25. `[https://huggingface.co/M-CLIP/XLM-Roberta-Large-Vit-B-16Plus](https://huggingface.co/M-CLIP/XLM-Roberta-Large-Vit-B-16Plus)` — M-CLIP XLM-RoBERTa-Large-Vit-B-16Plus card (accessed 2026-12-05).
+26. `[https://pypi.org/project/multilingual-clip/](https://pypi.org/project/multilingual-clip/)` — `multilingual-clip` PyPI metadata (accessed 2026-12-05).
+27. `[https://github.com/xinyu1205/recognize-anything](https://github.com/xinyu1205/recognize-anything)` — Recognize Anything / RAM++ repository (`Apache-2.0` code) (accessed 2026-12-05).
+28. `[https://arxiv.org/html/2306.03514v3](https://arxiv.org/html/2306.03514v3)` — Recognize Anything paper (RAM architecture and tag counts) (accessed 2026-12-05).
+29. `[https://huggingface.co/spaces/xinyu1205/recognize-anything/blob/main/ram_swin_large_14m.pth](https://huggingface.co/spaces/xinyu1205/recognize-anything/blob/main/ram_swin_large_14m.pth)` — RAM checkpoint file size metadata (accessed 2026-12-05).
+30. `[https://huggingface.co/xinyu1205/recognize-anything-plus-model/blob/main/ram_plus_swin_large_14m.pth](https://huggingface.co/xinyu1205/recognize-anything-plus-model/blob/main/ram_plus_swin_large_14m.pth)` — RAM++ checkpoint file size metadata (accessed 2026-12-05).
+31. `[https://github.com/Hangover3832/ComfyUI-Hangover-Recognize_Anything](https://github.com/Hangover3832/ComfyUI-Hangover-Recognize_Anything)` — RAM/RAM++/Tag2Text language support notes (accessed 2026-12-05).
+32. `[https://huggingface.co/thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)` — `thinkingmachines/Inkling-2-Mini` model card (`Apache-2.0`, Nov 20, 2026) (accessed 2026-12-05).
+33. `[https://github.com/microsoft/onnxruntime-extensions/blob/main/LICENSE](https://github.com/microsoft/onnxruntime-extensions/blob/main/LICENSE)` — ONNX Runtime extensions MIT License (accessed 2026-12-05).
+34. `[https://pypi.org/project/onnxruntime/](https://pypi.org/project/onnxruntime/)` — `onnxruntime` PyPI page (accessed 2026-12-05).
+35. `[https://pub.dev/packages/onnxruntime_core/license](https://pub.dev/packages/onnxruntime_core/license)` — ONNX Runtime MIT License notice (accessed 2026-12-05).
+36. `[https://onnxruntime.ai/docs/execution-providers/CoreML-ExecutionProvider.html](https://onnxruntime.ai/docs/execution-providers/CoreML-ExecutionProvider.html)` — ONNX Runtime CoreML Execution Provider documentation (accessed 2026-12-05).
+37. `[https://onnxruntime.ai/docs/execution-providers/DirectML-ExecutionProvider.html](https://onnxruntime.ai/docs/execution-providers/DirectML-ExecutionProvider.html)` — ONNX Runtime DirectML Execution Provider documentation (accessed 2026-12-05).
+38. `[https://github.com/microsoft/DirectML/blob/master/LICENSE](https://github.com/microsoft/DirectML/blob/master/LICENSE)` — Microsoft DirectML MIT License (accessed 2026-12-05).
+39. `[https://github.com/microsoft/directml](https://github.com/microsoft/directml)` — Microsoft DirectML repository & maintenance status (accessed 2026-12-05).
