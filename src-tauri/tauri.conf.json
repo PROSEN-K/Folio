@@ -37,9 +37,7 @@
     ],
     "externalBin": [
       "binaries/exiftool"
-    ],
-    "resources": {
-      "resources/*": ""
-    }
+    ]
+
   }
 }

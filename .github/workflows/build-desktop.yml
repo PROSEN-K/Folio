@@ -115,7 +115,7 @@ jobs:
       - name: Pre-create cargo target dirs (ort-sys copy-dylibs needs examples/ on Windows)
         if: runner.os == 'Windows'
         shell: bash
-        run: mkdir -p src-tauri/target/debug/examples src-tauri/target/debug/deps src-tauri/target/release/examples src-tauri/target/release/deps "src-tauri/target/${{ matrix.rust_target }}/release/examples" "src-tauri/target/${{ matrix.rust_target }}/release/deps"
+        run: for d in debug release "${{ matrix.rust_target }}/release" "${{ matrix.rust_target }}/debug"; do mkdir -p "src-tauri/target/$d/build/examples" "src-tauri/target/$d/build/deps" "src-tauri/target/$d/examples" "src-tauri/target/$d/deps"; done
 
       - name: Run Rust folio-core tests
         run: cargo test --manifest-path src-tauri/Cargo.toml -p folio-core -- --nocapture

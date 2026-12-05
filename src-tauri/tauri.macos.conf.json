@@ -1,0 +1,7 @@
+{
+  "bundle": {
+    "resources": {
+      "resources/exiftool-dist": "exiftool-dist"
+    }
+  }
+}
