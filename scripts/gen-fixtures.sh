@@ -15,7 +15,7 @@ jpg "$OUT/portrait_tagged.jpg" 320x240
   -GPSLatitude=41.8897 -GPSLatitudeRef=N -GPSLongitude=12.4694 -GPSLongitudeRef=E \
   -XMP-lr:HierarchicalSubject="Travel|Italy|Rome" -XMP-lr:HierarchicalSubject="Family|Summer" \
   -struct '-XMP-mwg-rs:RegionInfo={AppliedToDimensions={W=320,H=240,Unit=pixel},RegionList=[{Area={X=0.5,Y=0.4,W=0.2,H=0.3,Unit=normalized},Name=Elena,Type=Face}]}' \
-  -struct '-XMP-MP:RegionInfoMP={Regions=[{PersonDisplayName=Marco,Rectangle="0.1, 0.2, 0.15, 0.25"}]}'
+  -struct '-XMP-MP:RegionInfoMP={Regions=[{PersonDisplayName=Marco,Rectangle=0.1|, 0.2|, 0.15|, 0.25}]}'
 
 # 2. IMG_1001.JPG + IMG_1001.MOV (Live Photo pair by basename)
 jpg "$OUT/IMG_1001.JPG" 320x240
