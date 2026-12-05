@@ -539,6 +539,19 @@ fn list_open_with_apps() -> Vec<folio_core::openwith::InstalledApp> {
 }
 
 #[tauri::command]
+fn set_media_hidden(state: State<'_, AppState>, media_ids: Vec<i64>, hidden: bool) -> Result<usize, String> {
+    state.db.set_media_hidden(&media_ids, hidden).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn timeline_buckets(
+    state: State<'_, AppState>,
+    filter: MediaFilter,
+) -> Result<Vec<folio_core::models::TimelineBucket>, String> {
+    state.db.timeline_buckets(&filter).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn forget_media_ids(state: State<'_, AppState>, media_ids: Vec<i64>) -> Result<usize, String> {
     state.db.forget_media_ids(&media_ids).map_err(|e| e.to_string())
 }
@@ -1018,6 +1031,8 @@ pub fn run() {
             purge_offline_media,
             forget_missing_media,
             forget_media_ids,
+            set_media_hidden,
+            timeline_buckets,
             start_thumbnail_worker,
             trigger_rescan,
             set_media_rating,

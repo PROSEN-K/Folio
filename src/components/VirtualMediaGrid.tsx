@@ -17,6 +17,8 @@ interface VirtualMediaGridProps {
   onClearFilters: () => void;
   onAddFolder: () => void;
   onItemContextMenu?: (item: MediaItem, index: number, x: number, y: number) => void;
+  /** Scroll so this item index is in the first visible row; change `nonce` to re-trigger. */
+  scrollTo?: { index: number; nonce: number } | null;
 }
 
 const GAP = 10;
@@ -35,6 +37,7 @@ export const VirtualMediaGrid: React.FC<VirtualMediaGridProps> = ({
   onClearFilters,
   onAddFolder,
   onItemContextMenu,
+  scrollTo,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [viewport, setViewport] = useState({ width: 1100, height: 760 });
@@ -79,6 +82,14 @@ export const VirtualMediaGrid: React.FC<VirtualMediaGridProps> = ({
       }),
     [viewport.width, viewport.height, scrollTop, totalCount, thumbSize]
   );
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || !scrollTo) return;
+    const row = Math.floor(scrollTo.index / Math.max(1, metrics.columns));
+    el.scrollTop = row * metrics.rowHeight;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scrollTo?.nonce]);
 
   // Trigger SQLite page fetches whenever the visible index window changes
   useEffect(() => {

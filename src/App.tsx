@@ -6,7 +6,9 @@ import {
   assignMediaGps,
   fetchBootstrap,
   fetchMedia,
+  fetchTimeline,
   forgetMediaIds,
+  setMediaHidden,
   forgetMissingMedia,
   getFaceScanStatus,
   isTauriRuntime,
@@ -28,6 +30,7 @@ import { GpsAssignModal } from './components/GpsAssignModal';
 import { LibrarySchemaModal } from './components/LibrarySchemaModal';
 import { MapView } from './components/MapView';
 import { ItemContextMenu } from './components/ItemContextMenu';
+import { TimelineRuler } from './components/TimelineRuler';
 import { MediaViewer } from './components/MediaViewer';
 import { PeopleView } from './components/PeopleView';
 import { Sidebar } from './components/Sidebar';
@@ -45,6 +48,7 @@ import type {
   ScanProgress,
   TagNode,
   ThumbProgress,
+  TimelineBucket,
 } from './types';
 
 const PAGE_SIZE = 240;
@@ -206,6 +210,8 @@ export default function App() {
   const handleVisibleRangeChange = useCallback(
     (startIndex: number, endIndex: number) => {
       if (totalMediaCount <= 0) return;
+      const step = Math.max(1, Math.floor(totalMediaCount / 300));
+      setVisibleStart((prev) => (Math.abs(prev - startIndex) >= step ? startIndex : prev));
       const maxPage = Math.floor(Math.max(0, totalMediaCount - 1) / PAGE_SIZE);
       const startPage = Math.max(0, Math.floor(startIndex / PAGE_SIZE));
       // 1-page lookahead for smooth 50k scrolling
@@ -241,9 +247,28 @@ export default function App() {
     }
   }, [screen, gpsAssignIds, loadMapMedia]);
 
+  const [timeline, setTimeline] = useState<TimelineBucket[]>([]);
+  const [visibleStart, setVisibleStart] = useState(0);
+  const [gridScrollTo, setGridScrollTo] = useState<{ index: number; nonce: number } | null>(null);
   const [confirmForget, setConfirmForget] = useState<
     { ids: number[] | null; count: number; rootId?: number } | null
   >(null);
+
+  // Month buckets for the timeline ruler (date sorts only; the backend returns [] otherwise).
+  useEffect(() => {
+    if (screen !== 'library') return;
+    let cancelled = false;
+    fetchTimeline({ ...filter, limit: undefined, offset: undefined })
+      .then((b) => {
+        if (!cancelled) setTimeline(b);
+      })
+      .catch(() => {
+        if (!cancelled) setTimeline([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [filter, totalMediaCount, screen]);
 
   const refreshAll = useCallback(async () => {
     await Promise.all([
@@ -510,6 +535,23 @@ export default function App() {
         ? `${copiedGpsSource.lat.toFixed(3)}, ${copiedGpsSource.lon.toFixed(3)}`
         : copiedGpsSource.filename)
     : null;
+
+  const toggleHidden = async (ids: number[]) => {
+    const unhide = !!filter.hiddenOnly;
+    try {
+      await setMediaHidden(ids, !unhide);
+      showToast(
+        unhide
+          ? `Unhid ${ids.length} item(s)`
+          : `Hid ${ids.length} item(s) — find them under Hidden in the sidebar`
+      );
+      setSelectedIds(new Set());
+      setViewerState(null);
+      await refreshAll();
+    } catch (err: any) {
+      showToast(`${unhide ? 'Unhide' : 'Hide'} failed: ${err?.message ?? err}`);
+    }
+  };
 
   const doForget = async () => {
     const c = confirmForget;
@@ -840,7 +882,9 @@ export default function App() {
                 onClearSelection={() => setSelectedIds(new Set())}
               />
 
+              <div className="flex min-h-0 min-w-0 flex-1">
               <VirtualMediaGrid
+                scrollTo={gridScrollTo}
                 itemsByIndex={mediaByIndex}
                 totalCount={totalMediaCount}
                 totalLibraryCount={bootstrap?.stats.totalMedia ?? 0}
@@ -859,6 +903,16 @@ export default function App() {
                   openItemMenu(item, x, y, () => handleOpenGridItem(index))
                 }
               />
+              <TimelineRuler
+                buckets={timeline}
+                totalCount={totalMediaCount}
+                currentIndex={visibleStart}
+                onJump={(index) => {
+                  setVisibleStart(index);
+                  setGridScrollTo({ index, nonce: Date.now() });
+                }}
+              />
+              </div>
             </>
           )}
 
@@ -980,6 +1034,8 @@ export default function App() {
           onPasteGps={() => pasteGpsTo(ctxMenu.targetIds)}
           onAssignGps={() => setGpsAssignIds(ctxMenu.targetIds)}
           onNotify={showToast}
+          hiddenView={!!filter.hiddenOnly}
+          onToggleHidden={() => toggleHidden(ctxMenu.targetIds)}
           onForget={() =>
             setConfirmForget({
               ids: ctxMenu.targetIds,

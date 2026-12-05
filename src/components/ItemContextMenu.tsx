@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { ChevronRight, ClipboardPaste, Copy, ExternalLink, FolderOpen, MapPin, Maximize2, Trash2 } from 'lucide-react';
+import { ChevronRight, ClipboardPaste, Copy, ExternalLink, FolderOpen, EyeOff, MapPin, Maximize2, Trash2 } from 'lucide-react';
 import {
   listOpenWithApps,
   openMediaExternal,
@@ -22,6 +22,9 @@ interface ItemContextMenuProps {
   onAssignGps: () => void;
   onNotify: (message: string) => void;
   onForget: () => void;
+  /** True when the item is being shown in the Hidden view. */
+  hiddenView: boolean;
+  onToggleHidden: () => void;
 }
 
 let cachedApps: OpenWithApp[] | null = null;
@@ -42,6 +45,8 @@ export const ItemContextMenu: React.FC<ItemContextMenuProps> = ({
   onAssignGps,
   onNotify,
   onForget,
+  hiddenView,
+  onToggleHidden,
 }) => {
   const ref = useRef<HTMLDivElement | null>(null);
   const [pos, setPos] = useState({ left: x, top: y });
@@ -174,6 +179,11 @@ export const ItemContextMenu: React.FC<ItemContextMenuProps> = ({
         onClick={() => run('Show in folder', () => revealMediaInFolder(item.id))}
       >
         <FolderOpen className="h-3.5 w-3.5" /> Show in folder
+      </button>
+      <button type="button" role="menuitem" className={rowClass} onClick={() => { onClose(); onToggleHidden(); }}>
+        <EyeOff className="h-3.5 w-3.5" />
+        {hiddenView ? 'Unhide' : 'Hide'}
+        {selectedCount > 1 ? ` ${selectedCount} items` : ''}
       </button>
       {canForget && (
         <button

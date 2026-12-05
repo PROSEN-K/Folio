@@ -4,6 +4,7 @@ import {
   ChevronDown,
   ChevronRight,
   Database,
+  EyeOff,
   Folder,
   FolderOpen,
   MapPin,
@@ -173,7 +174,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
     filter.gps === 'all' &&
     filter.mediaType === 'all' &&
     filter.minRating === 0 &&
-    !filter.missingOnly;
+    !filter.missingOnly &&
+    !filter.hiddenOnly;
 
   return (
     <aside
@@ -199,6 +201,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   format: 'all',
                   minRating: 0,
                   missingOnly: false,
+                  hiddenOnly: false,
                   q: '',
                   dateFrom: '',
                   dateTo: '',
@@ -301,6 +304,23 @@ export const Sidebar: React.FC<SidebarProps> = ({
               </span>
               <span className="font-mono text-[11px] tabular-nums text-[#7E8594]">
                 {(stats?.missingCount ?? 0).toLocaleString()}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onQuickFilter({ hiddenOnly: !filter.hiddenOnly })}
+              className={`flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-[13px] transition-colors ${
+                filter.hiddenOnly
+                  ? 'bg-[#252932] font-medium text-white'
+                  : 'text-[#C4C9D4] hover:bg-[#1C1F25] hover:text-white'
+              }`}
+            >
+              <span className="flex items-center gap-2">
+                <EyeOff className="h-3.5 w-3.5 text-[#8B93A3]" />
+                Hidden
+              </span>
+              <span className="font-mono text-[11px] tabular-nums text-[#7E8594]">
+                {(stats?.hiddenCount ?? 0).toLocaleString()}
               </span>
             </button>
           </div>

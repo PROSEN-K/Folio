@@ -361,7 +361,7 @@ impl FolioDb {
                 COALESCE(SUM(CASE WHEN motion_photo_offset IS NOT NULL THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN thumb_ready = 0 AND is_offline = 0 AND is_missing = 0 THEN 1 ELSE 0 END), 0)
              FROM media
-             WHERE is_live_companion = 0",
+             WHERE is_live_companion = 0 AND is_hidden = 0",
             [],
             |row| {
                 Ok((
@@ -393,6 +393,11 @@ impl FolioDb {
         )?;
         let unknown_clusters_count: i64 = conn.query_row(
             "SELECT COUNT(DISTINCT cluster_id) FROM face_regions WHERE status = 'unassigned' AND cluster_id IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        let hidden_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM media WHERE is_hidden = 1 AND is_live_companion = 0",
             [],
             |r| r.get(0),
         )?;
@@ -443,6 +448,7 @@ impl FolioDb {
                 no_gps_count,
                 offline_count,
                 missing_count,
+                hidden_count,
                 live_photos_count,
                 motion_photos_count,
                 pending_thumbs_count,
@@ -572,91 +578,63 @@ impl FolioDb {
         Ok(n)
     }
 
+    /// Hide or unhide items (DB only; files are never touched).
+    pub fn set_media_hidden(&self, ids: &[i64], hidden: bool) -> Result<usize, DbError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        let mut n = 0;
+        for chunk in ids.chunks(500) {
+            let ph = vec!["?"; chunk.len()].join(",");
+            let sql = format!("UPDATE media SET is_hidden = ?, updated_at = datetime('now') WHERE id IN ({})", ph);
+            let mut vals: Vec<i64> = vec![if hidden { 1 } else { 0 }];
+            vals.extend_from_slice(chunk);
+            n += tx.execute(&sql, rusqlite::params_from_iter(vals.iter()))?;
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+
+    /// Month buckets for the timeline ruler, in the grid's current order. Only meaningful for
+    /// date sorts; returns an empty list for other sorts.
+    pub fn timeline_buckets(&self, filter: &MediaFilter) -> Result<Vec<TimelineBucket>, DbError> {
+        let asc = filter.sort_by == "taken_asc";
+        if !(asc || filter.sort_by == "taken_desc" || filter.sort_by.is_empty()) {
+            return Ok(Vec::new());
+        }
+        let conn = self.connect()?;
+        let (where_sql, values) = build_media_where(&conn, filter)?;
+        let sql = format!(
+            "SELECT substr(m.taken_at, 1, 7) AS ym, COUNT(*)
+             FROM media m
+             JOIN folders f ON m.folder_id = f.id
+             JOIN watched_roots wr ON f.root_id = wr.id
+             {} GROUP BY ym ORDER BY ym {}",
+            where_sql,
+            if asc { "ASC" } else { "DESC" }
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize))
+        })?;
+        let mut out = Vec::new();
+        let mut offset = 0usize;
+        for row in rows {
+            let (ym, count) = row?;
+            out.push(TimelineBucket { ym, count, offset });
+            offset += count;
+        }
+        Ok(out)
+    }
+
     /// SQLite-paged media query (LIMIT/OFFSET) so the grid never loads 50k rows into memory at once.
     pub fn query_media(&self, filter: &MediaFilter, lite: bool) -> Result<MediaQueryResult, DbError> {
         let t0 = Instant::now();
         let conn = self.connect()?;
 
-        let mut clauses: Vec<String> = vec!["m.is_live_companion = 0".to_string()];
-        let mut values: Vec<rusqlite::types::Value> = Vec::new();
-
-        if let Some(fid) = filter.folder_id {
-            let ids = get_descendant_folder_ids(&conn, fid)?;
-            if !ids.is_empty() {
-                let ph = vec!["?"; ids.len()].join(",");
-                clauses.push(format!("m.folder_id IN ({})", ph));
-                for id in ids {
-                    values.push(rusqlite::types::Value::Integer(id));
-                }
-            }
-        }
-
-        if let Some(tid) = filter.tag_id {
-            let ids = get_descendant_tag_ids(&conn, tid)?;
-            if !ids.is_empty() {
-                let ph = vec!["?"; ids.len()].join(",");
-                clauses.push(format!(
-                    "EXISTS (SELECT 1 FROM media_tags mt WHERE mt.media_id = m.id AND mt.tag_id IN ({}))",
-                    ph
-                ));
-                for id in ids {
-                    values.push(rusqlite::types::Value::Integer(id));
-                }
-            }
-        }
-
-        if let Some(pid) = filter.person_id {
-            clauses.push(
-                "EXISTS (SELECT 1 FROM face_regions fr WHERE fr.media_id = m.id AND fr.person_id = ? AND fr.status = 'confirmed')".to_string(),
-            );
-            values.push(rusqlite::types::Value::Integer(pid));
-        }
-
-        if filter.min_rating > 0 && filter.min_rating <= 5 {
-            clauses.push("m.rating >= ?".to_string());
-            values.push(rusqlite::types::Value::Integer(filter.min_rating));
-        }
-
-        if filter.media_type == "photo" || filter.media_type == "video" {
-            clauses.push("m.media_type = ?".to_string());
-            values.push(rusqlite::types::Value::Text(filter.media_type.clone()));
-        }
-
-        if matches!(filter.format.as_str(), "JPG" | "HEIC" | "PNG" | "MP4" | "MOV") {
-            clauses.push("m.format = ?".to_string());
-            values.push(rusqlite::types::Value::Text(filter.format.clone()));
-        }
-
-        if filter.gps == "has_gps" {
-            clauses.push("m.lat IS NOT NULL AND m.lon IS NOT NULL".to_string());
-        } else if filter.gps == "no_gps" {
-            clauses.push("(m.lat IS NULL OR m.lon IS NULL)".to_string());
-        }
-
-        if filter.missing_only {
-            clauses.push("(m.is_missing = 1 AND m.is_offline = 0)".to_string());
-        }
-
-        if !filter.date_from.trim().is_empty() {
-            clauses.push("m.taken_at >= ?".to_string());
-            values.push(rusqlite::types::Value::Text(filter.date_from.trim().to_string()));
-        }
-        if !filter.date_to.trim().is_empty() {
-            clauses.push("m.taken_at <= ?".to_string());
-            values.push(rusqlite::types::Value::Text(format!("{}T23:59:59", filter.date_to.trim())));
-        }
-
-        if !filter.q.trim().is_empty() {
-            let like = format!("%{}%", filter.q.trim());
-            clauses.push(
-                "(m.filename LIKE ? OR m.rel_path LIKE ? OR COALESCE(m.camera_model, '') LIKE ? OR COALESCE(m.location_name, '') LIKE ? OR EXISTS (SELECT 1 FROM media_tags mt JOIN tags t ON mt.tag_id = t.id WHERE mt.media_id = m.id AND t.full_path LIKE ?) OR EXISTS (SELECT 1 FROM face_regions fr JOIN people p ON fr.person_id = p.id WHERE fr.media_id = m.id AND fr.status = 'confirmed' AND p.name LIKE ?))".to_string(),
-            );
-            for _ in 0..6 {
-                values.push(rusqlite::types::Value::Text(like.clone()));
-            }
-        }
-
-        let where_sql = format!("WHERE {}", clauses.join(" AND "));
+        let (where_sql, values) = build_media_where(&conn, filter)?;
 
         // First query exact total matching rows (fast indexed COUNT in SQLite)
         let count_sql = format!(
@@ -1240,6 +1218,96 @@ impl FolioDb {
     }
 }
 
+/// Builds the shared `WHERE` clause (and bound values) for a media filter.
+fn build_media_where(conn: &Connection, filter: &MediaFilter) -> Result<(String, Vec<rusqlite::types::Value>), DbError> {
+        let mut clauses: Vec<String> = vec!["m.is_live_companion = 0".to_string()];
+        let mut values: Vec<rusqlite::types::Value> = Vec::new();
+
+        if let Some(fid) = filter.folder_id {
+            let ids = get_descendant_folder_ids(conn, fid)?;
+            if !ids.is_empty() {
+                let ph = vec!["?"; ids.len()].join(",");
+                clauses.push(format!("m.folder_id IN ({})", ph));
+                for id in ids {
+                    values.push(rusqlite::types::Value::Integer(id));
+                }
+            }
+        }
+
+        if let Some(tid) = filter.tag_id {
+            let ids = get_descendant_tag_ids(conn, tid)?;
+            if !ids.is_empty() {
+                let ph = vec!["?"; ids.len()].join(",");
+                clauses.push(format!(
+                    "EXISTS (SELECT 1 FROM media_tags mt WHERE mt.media_id = m.id AND mt.tag_id IN ({}))",
+                    ph
+                ));
+                for id in ids {
+                    values.push(rusqlite::types::Value::Integer(id));
+                }
+            }
+        }
+
+        if let Some(pid) = filter.person_id {
+            clauses.push(
+                "EXISTS (SELECT 1 FROM face_regions fr WHERE fr.media_id = m.id AND fr.person_id = ? AND fr.status = 'confirmed')".to_string(),
+            );
+            values.push(rusqlite::types::Value::Integer(pid));
+        }
+
+        if filter.min_rating > 0 && filter.min_rating <= 5 {
+            clauses.push("m.rating >= ?".to_string());
+            values.push(rusqlite::types::Value::Integer(filter.min_rating));
+        }
+
+        if filter.media_type == "photo" || filter.media_type == "video" {
+            clauses.push("m.media_type = ?".to_string());
+            values.push(rusqlite::types::Value::Text(filter.media_type.clone()));
+        }
+
+        if matches!(filter.format.as_str(), "JPG" | "HEIC" | "PNG" | "MP4" | "MOV") {
+            clauses.push("m.format = ?".to_string());
+            values.push(rusqlite::types::Value::Text(filter.format.clone()));
+        }
+
+        if filter.gps == "has_gps" {
+            clauses.push("m.lat IS NOT NULL AND m.lon IS NOT NULL".to_string());
+        } else if filter.gps == "no_gps" {
+            clauses.push("(m.lat IS NULL OR m.lon IS NULL)".to_string());
+        }
+
+        if filter.missing_only {
+            clauses.push("(m.is_missing = 1 AND m.is_offline = 0)".to_string());
+        }
+
+        if !filter.date_from.trim().is_empty() {
+            clauses.push("m.taken_at >= ?".to_string());
+            values.push(rusqlite::types::Value::Text(filter.date_from.trim().to_string()));
+        }
+        if !filter.date_to.trim().is_empty() {
+            clauses.push("m.taken_at <= ?".to_string());
+            values.push(rusqlite::types::Value::Text(format!("{}T23:59:59", filter.date_to.trim())));
+        }
+
+        if !filter.q.trim().is_empty() {
+            let like = format!("%{}%", filter.q.trim());
+            clauses.push(
+                "(m.filename LIKE ? OR m.rel_path LIKE ? OR COALESCE(m.camera_model, '') LIKE ? OR COALESCE(m.location_name, '') LIKE ? OR EXISTS (SELECT 1 FROM media_tags mt JOIN tags t ON mt.tag_id = t.id WHERE mt.media_id = m.id AND t.full_path LIKE ?) OR EXISTS (SELECT 1 FROM face_regions fr JOIN people p ON fr.person_id = p.id WHERE fr.media_id = m.id AND fr.status = 'confirmed' AND p.name LIKE ?))".to_string(),
+            );
+            for _ in 0..6 {
+                values.push(rusqlite::types::Value::Text(like.clone()));
+            }
+        }
+
+
+        if filter.hidden_only {
+            clauses.push("m.is_hidden = 1".to_string());
+        } else {
+            clauses.push("m.is_hidden = 0".to_string());
+        }
+        Ok((format!("WHERE {}", clauses.join(" AND ")), values))
+}
+
 fn apply_migrations(conn: &Connection) {
     let alters = [
         "ALTER TABLE watched_roots ADD COLUMN is_offline INTEGER NOT NULL DEFAULT 0",
@@ -1254,6 +1322,7 @@ fn apply_migrations(conn: &Connection) {
         "ALTER TABLE media ADD COLUMN live_video_path TEXT",
         "ALTER TABLE media ADD COLUMN is_live_companion INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE media ADD COLUMN motion_photo_offset INTEGER",
+        "ALTER TABLE media ADD COLUMN is_hidden INTEGER NOT NULL DEFAULT 0",
         // Step 3 face scanning + Step 5 metadata provenance
         "ALTER TABLE media ADD COLUMN gps_source TEXT NOT NULL DEFAULT 'file'",
         "ALTER TABLE media ADD COLUMN gps_updated_at TEXT",
@@ -1277,6 +1346,7 @@ fn apply_migrations(conn: &Connection) {
            rejected_at TEXT NOT NULL DEFAULT (datetime('now')),
            PRIMARY KEY (face_id, person_id)
          );
+         CREATE INDEX IF NOT EXISTS idx_media_hidden ON media(is_hidden);
          CREATE INDEX IF NOT EXISTS idx_media_faces_scanned ON media(faces_scanned_model);
          CREATE INDEX IF NOT EXISTS idx_faces_cluster ON face_regions(cluster_id) WHERE cluster_id IS NOT NULL;
          CREATE INDEX IF NOT EXISTS idx_face_rejections_face ON face_rejections(face_id);",

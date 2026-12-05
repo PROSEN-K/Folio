@@ -16,6 +16,7 @@ import type {
   TagNode,
   ThumbProgress,
   WatchedRoot,
+  TimelineBucket,
 } from './types';
 
 export interface BootstrapResponse {
@@ -286,6 +287,16 @@ export async function removeWatchedRoot(id: number): Promise<void> {
 export async function purgeOfflineMedia(rootId?: number): Promise<number> {
   requireTauri();
   return invoke<number>('purge_offline_media', { rootId: rootId ?? null });
+}
+
+export async function setMediaHidden(mediaIds: number[], hidden: boolean): Promise<number> {
+  requireTauri();
+  return invoke<number>('set_media_hidden', { mediaIds, hidden });
+}
+
+export async function fetchTimeline(filter: MediaFilter): Promise<TimelineBucket[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<TimelineBucket[]>('timeline_buckets', { filter });
 }
 
 export async function forgetMediaIds(mediaIds: number[]): Promise<number> {

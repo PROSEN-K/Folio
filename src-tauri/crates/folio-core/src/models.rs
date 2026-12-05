@@ -187,6 +187,9 @@ pub struct MediaFilter {
     pub gps: String,
     #[serde(default)]
     pub missing_only: bool,
+    /// false (default): hidden items are excluded everywhere; true: show ONLY hidden items.
+    #[serde(default)]
+    pub hidden_only: bool,
     #[serde(default)]
     pub date_from: String,
     #[serde(default)]
@@ -284,6 +287,7 @@ pub struct LibraryStats {
     pub no_gps_count: i64,
     pub offline_count: i64,
     pub missing_count: i64,
+    pub hidden_count: i64,
     pub live_photos_count: i64,
     pub motion_photos_count: i64,
     pub pending_thumbs_count: i64,
@@ -295,6 +299,15 @@ pub struct LibraryStats {
     pub cached_tiles_count: usize,
     pub thumb_cache_kb: u64,
     pub db_size_kb: u64,
+}
+
+/// One month of the timeline ruler: `ym` is "YYYY-MM", `offset` is the grid index of its first item.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineBucket {
+    pub ym: String,
+    pub count: usize,
+    pub offset: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

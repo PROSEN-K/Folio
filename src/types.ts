@@ -153,6 +153,7 @@ export interface MediaFilter {
   format: 'all' | 'JPG' | 'HEIC' | 'PNG' | 'MP4' | 'MOV';
   gps: 'all' | 'has_gps' | 'no_gps';
   missingOnly: boolean;
+  hiddenOnly?: boolean;
   dateFrom: string;
   dateTo: string;
   sortBy: 'taken_desc' | 'taken_asc' | 'rating_desc' | 'name_asc';
@@ -220,6 +221,7 @@ export interface LibraryStats {
   noGpsCount: number;
   offlineCount: number;
   missingCount: number;
+  hiddenCount?: number;
   livePhotosCount: number;
   motionPhotosCount: number;
   pendingThumbsCount: number;
@@ -234,3 +236,9 @@ export interface LibraryStats {
 }
 
 export type ActiveScreen = 'library' | 'map' | 'people' | 'faces';
+
+export interface TimelineBucket {
+  ym: string;
+  count: number;
+  offset: number;
+}
