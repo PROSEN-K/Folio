@@ -56,8 +56,8 @@ jobs:
           set -euo pipefail
           mkdir -p src-tauri/binaries src-tauri/resources/exiftool-dist
           curl -sSfL "https://github.com/exiftool/exiftool/archive/refs/heads/master.tar.gz" -o /tmp/exiftool.tar.gz
-          tar -xzf /tmp/exiftool.tar.gz -C /tmp
-          ET_DIR=$(find /tmp -maxdepth 1 -type d -name 'exiftool-*' | head -n 1)
+          mkdir -p /tmp/et-extract && tar -xzf /tmp/exiftool.tar.gz -C /tmp/et-extract
+          ET_DIR=$(find /tmp/et-extract -mindepth 1 -maxdepth 1 -type d | head -n 1)
           cp "$ET_DIR/exiftool" src-tauri/resources/exiftool-dist/exiftool
           cp -R "$ET_DIR/lib" src-tauri/resources/exiftool-dist/lib
           chmod +x src-tauri/resources/exiftool-dist/exiftool
@@ -90,7 +90,7 @@ jobs:
           $etVer = (Invoke-WebRequest -Uri "https://exiftool.org/ver.txt" -UseBasicParsing).Content.ToString().Trim()
           if ($etVer -notmatch '^\d+\.\d+$') { throw "Unexpected ExifTool version string: '$etVer'" }
           $etZip = "$env:TEMP\exiftool-$etVer-win64.zip"
-          curl.exe -fSL --retry 3 "https://exiftool.org/exiftool-${etVer}_64.zip" -o $etZip
+          curl.exe -fSL --retry 3 "https://sourceforge.net/projects/exiftool/files/exiftool-${etVer}_64.zip/download" -o $etZip
           if ($LASTEXITCODE -ne 0) { throw "ExifTool download failed" }
           Expand-Archive -Path $etZip -DestinationPath "$env:TEMP\exiftool-extract" -Force
           $etRoot = Get-ChildItem -Path "$env:TEMP\exiftool-extract" -Directory | Select-Object -First 1
