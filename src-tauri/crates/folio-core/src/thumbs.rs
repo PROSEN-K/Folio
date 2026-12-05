@@ -216,10 +216,20 @@ fn decode_heic_wic(_source: &Path) -> Option<DynamicImage> {
     None
 }
 
-fn render_heic_sips(source: &Path, dest: &Path, max_edge: u32, quality: u8) -> bool {
+#[cfg(target_os = "macos")]
+fn sips_dimensions(source: &Path) -> Option<(u32, u32)> {
+    let out = Command::new("sips").args(["-g", "pixelWidth", "-g", "pixelHeight"]).arg(source).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let get = |key: &str| -> Option<u32> {
+        text.lines().find(|l| l.trim_start().starts_with(key))?.split(':').nth(1)?.trim().parse().ok()
+    };
+    Some((get("pixelWidth")?, get("pixelHeight")?))
+}
+
+fn render_heic_sips(source: &Path, dest: &Path, max_edge: u32, quality: u8, orientation: i64) -> bool {
     #[cfg(target_os = "macos")]
     {
-        return Command::new("sips")
+        let ok = Command::new("sips")
             .args([
                 "-Z",
                 &max_edge.to_string(),
@@ -238,10 +248,29 @@ fn render_heic_sips(source: &Path, dest: &Path, max_edge: u32, quality: u8) -> b
             .status()
             .map(|s| s.success() && dest.exists())
             .unwrap_or(false);
+        if ok && matches!(orientation, 5..=8) {
+            // sips honours HEIF `irot` but ignores a bare EXIF Orientation tag. If the output still has
+            // the stored (unrotated) aspect ratio, apply the EXIF rotation ourselves.
+            if let (Some((sw, sh)), Ok((ow, oh))) =
+                (sips_dimensions(source), image::image_dimensions(dest))
+            {
+                if sw != sh && (sw > sh) == (ow > oh) {
+                    if let Ok(img) = image::open(dest) {
+                        let _ = encode_jpeg_atomic(
+                            &apply_exif_orientation(img, orientation),
+                            max_edge,
+                            quality,
+                            dest,
+                        );
+                    }
+                }
+            }
+        }
+        return ok;
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (source, dest, max_edge, quality);
+        let _ = (source, dest, max_edge, quality, orientation);
         false
     }
 }
@@ -379,7 +408,7 @@ pub fn ensure_thumbnails_pair(
     // 2. HEIC / HEIF photos: macOS `sips` -> Windows WIC -> bundled LGPL FFmpeg -> Rust fallback
     if format.eq_ignore_ascii_case("HEIC") {
         // macOS native sips (respects EXIF orientation natively)
-        if render_heic_sips(source_path, &dest_1024, PREVIEW_THUMB_PX, 84) {
+        if render_heic_sips(source_path, &dest_1024, PREVIEW_THUMB_PX, 84, orientation) {
             if let Ok(img) = image::open(&dest_1024) {
                 if encode_jpeg_atomic(&img, GRID_THUMB_PX, 80, &dest_256) {
                     return Some(thumb_file);
@@ -461,7 +490,7 @@ pub fn ensure_full_preview_2560(
     }
     let _ = fs::create_dir_all(preview_2560_dir);
 
-    if render_heic_sips(source_path, &dest, FULL_PREVIEW_PX, 85) {
+    if render_heic_sips(source_path, &dest, FULL_PREVIEW_PX, 85, orientation) {
         return Some(dest);
     }
     if let Some(wic_img) = decode_heic_wic(source_path) {
