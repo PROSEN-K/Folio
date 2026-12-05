@@ -284,6 +284,17 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
     }
 }
 
+/// Imported (XMP-MWG / MS-Photo) and user-confirmed faces always win: a new detection whose box
+/// overlaps any existing face with IoU strictly greater than 0.5 is discarded, never inserted.
+pub fn overlaps_existing_face(
+    det: (f64, f64, f64, f64),
+    existing: impl IntoIterator<Item = (f64, f64, f64, f64)>,
+) -> bool {
+    existing
+        .into_iter()
+        .any(|ex| box_iou(det, ex) > IMPORTED_OVERLAP_IOU_THRESHOLD)
+}
+
 pub fn box_iou(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> f64 {
     let ax1 = a.0;
     let ay1 = a.1;
@@ -1052,10 +1063,10 @@ where
 
                         // 2. Insert newly detected faces that do NOT overlap any existing face (IoU > 0.5)
                         for det in detected {
-                            let overlaps_existing = item.existing_faces.iter().any(|ex| {
-                                box_iou((det.x, det.y, det.w, det.h), (ex.x, ex.y, ex.w, ex.h))
-                                    > IMPORTED_OVERLAP_IOU_THRESHOLD
-                            });
+                            let overlaps_existing = overlaps_existing_face(
+                                (det.x, det.y, det.w, det.h),
+                                item.existing_faces.iter().map(|ex| (ex.x, ex.y, ex.w, ex.h)),
+                            );
                             if overlaps_existing {
                                 continue;
                             }
@@ -1189,5 +1200,16 @@ mod tests {
         assert!(iou_overlap > 0.5);
         let iou_disjoint = box_iou((0.0, 0.0, 0.1, 0.1), (0.5, 0.5, 0.2, 0.2));
         assert_eq!(iou_disjoint, 0.0);
+    }
+
+    #[test]
+    fn imported_faces_win_when_iou_exceeds_half() {
+        let imported = [(0.20, 0.20, 0.40, 0.40)];
+        // Nearly identical box (IoU ~ 0.78): detection is dropped, imported tag wins.
+        assert!(overlaps_existing_face((0.25, 0.20, 0.40, 0.40), imported));
+        // Shifted so IoU is well below 0.5: detection is kept as a new face.
+        assert!(!overlaps_existing_face((0.50, 0.20, 0.40, 0.40), imported));
+        // No existing faces: nothing to overlap.
+        assert!(!overlaps_existing_face((0.1, 0.1, 0.2, 0.2), std::iter::empty()));
     }
 }
