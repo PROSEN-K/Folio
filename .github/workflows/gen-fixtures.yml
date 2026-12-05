@@ -1,0 +1,17 @@
+name: Generate test fixtures (manual)
+on: workflow_dispatch
+jobs:
+  gen:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install ffmpeg
+      - name: Get ExifTool
+        run: |
+          mkdir -p /tmp/et && curl -sSfL https://github.com/exiftool/exiftool/archive/refs/heads/master.tar.gz | tar -xz -C /tmp/et
+          echo "EXIFTOOL=$(find /tmp/et -mindepth 2 -maxdepth 2 -name exiftool -type f | head -1)" >> "$GITHUB_ENV"
+      - run: bash scripts/gen-fixtures.sh out
+      - name: Show metadata
+        run: for f in out/*; do echo "== $f"; perl "$EXIFTOOL" -G -s -Rating -DateTimeOriginal -OffsetTimeOriginal -HierarchicalSubject -RegionName -PersonDisplayName -Rotation -ImageWidth -ImageHeight -Orientation -GPSLatitude -GPSLongitude -GPSCoordinates -CreationDate -CompressorID "$f" || true; done
+      - uses: actions/upload-artifact@v4
+        with: { name: fixtures, path: out/* }
