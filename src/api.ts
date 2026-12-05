@@ -2,7 +2,10 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { open as openNativeDialog } from '@tauri-apps/plugin-dialog';
 import type {
+  FaceCluster,
+  FaceModelStatus,
   FaceRegion,
+  FaceScanProgress,
   FolderNode,
   LibraryStats,
   MediaFilter,
@@ -36,6 +39,7 @@ export interface BootstrapResponse {
   exiftoolPath: string | null;
   ffmpegAvailable: boolean;
   ffmpegPath: string | null;
+  faceModels: FaceModelStatus;
 }
 
 export function isTauriRuntime(): boolean {
@@ -121,7 +125,9 @@ const EMPTY_BOOTSTRAP: BootstrapResponse = {
     livePhotosCount: 0,
     motionPhotosCount: 0,
     pendingThumbsCount: 0,
+    pendingFaceScanCount: 0,
     pendingFacesCount: 0,
+    unknownClustersCount: 0,
     peopleCount: 0,
     tagsCount: 0,
     cachedTilesCount: 0,
@@ -132,6 +138,15 @@ const EMPTY_BOOTSTRAP: BootstrapResponse = {
   exiftoolPath: null,
   ffmpegAvailable: false,
   ffmpegPath: null,
+  faceModels: {
+    ready: false,
+    modelVersion: 'yunet-2023mar+sface-2021dec',
+    modelsDir: '',
+    yunetReady: false,
+    sfaceReady: false,
+    yunetLicense: 'MIT (OpenCV Model Zoo)',
+    sfaceLicense: 'Apache-2.0 (OpenCV Model Zoo)',
+  },
 };
 
 function requireTauri(): void {
@@ -187,6 +202,20 @@ export async function subscribeThumbProgress(
       thumbUrl: p.thumbUrl ? resolveFolioUrl(p.thumbUrl) : null,
       previewUrl: p.previewUrl ? resolveFolioUrl(p.previewUrl) : null,
     });
+  });
+  return () => {
+    unlisten();
+  };
+}
+
+export async function subscribeFaceProgress(
+  onProgress: (p: FaceScanProgress) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  const unlisten: UnlistenFn = await listen<FaceScanProgress>('face-progress', (ev) => {
+    onProgress(ev.payload);
   });
   return () => {
     unlisten();
@@ -320,6 +349,33 @@ export async function assignMediaGps(payload: {
   return invoke<number>('assign_media_gps', { payload });
 }
 
+export async function downloadFaceModels(): Promise<FaceModelStatus> {
+  requireTauri();
+  return invoke<FaceModelStatus>('download_face_models');
+}
+
+export async function getFaceScanStatus(): Promise<FaceScanProgress | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  return invoke<FaceScanProgress | null>('get_face_scan_status');
+}
+
+export async function startFaceScan(threshold?: number): Promise<void> {
+  requireTauri();
+  await invoke('start_face_scan', { threshold: threshold ?? null });
+}
+
+export async function pauseFaceScan(): Promise<void> {
+  requireTauri();
+  await invoke('pause_face_scan');
+}
+
+export async function resumeFaceScan(threshold?: number): Promise<void> {
+  requireTauri();
+  await invoke('resume_face_scan', { threshold: threshold ?? null });
+}
+
 export async function fetchFaceReviewQueue(threshold: number): Promise<FaceRegion[]> {
   if (!isTauriRuntime()) {
     return [];
@@ -332,12 +388,57 @@ export async function fetchFaceReviewQueue(threshold: number): Promise<FaceRegio
   }));
 }
 
+export async function fetchUnknownFaceClusters(): Promise<FaceCluster[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  const clusters = await invoke<FaceCluster[]>('get_unknown_face_clusters');
+  return clusters.map((c) => ({
+    ...c,
+    faces: c.faces.map((f) => ({
+      ...f,
+      media_thumb_url: f.media_thumb_url ? resolveFolioUrl(f.media_thumb_url) : f.media_thumb_url,
+      media_url: f.media_url ? resolveFolioUrl(f.media_url) : f.media_url,
+    })),
+  }));
+}
+
 export async function submitFaceDecision(
   faceId: number,
-  payload: { action: 'confirm' | 'reject' | 'assign_new'; personId?: number; newPersonName?: string }
+  payload: {
+    action: 'confirm' | 'reject' | 'assign_new' | 'dismiss';
+    personId?: number;
+    newPersonName?: string;
+  },
+  threshold?: number
 ): Promise<void> {
   requireTauri();
-  await invoke('submit_face_decision', { faceId, payload });
+  await invoke('submit_face_decision', {
+    faceId,
+    payload,
+    threshold: threshold ?? null,
+  });
+}
+
+export async function nameFaceCluster(
+  payload: { clusterId: number; personId?: number; newPersonName?: string },
+  threshold?: number
+): Promise<number> {
+  requireTauri();
+  return invoke<number>('name_face_cluster', {
+    payload,
+    threshold: threshold ?? null,
+  });
+}
+
+export async function dismissFaceCluster(clusterId: number): Promise<number> {
+  requireTauri();
+  return invoke<number>('dismiss_face_cluster', { clusterId });
+}
+
+export async function rematchFaces(threshold?: number): Promise<[number, number]> {
+  requireTauri();
+  return invoke<[number, number]>('rematch_faces', { threshold: threshold ?? null });
 }
 
 export async function renamePerson(id: number, name: string): Promise<void> {

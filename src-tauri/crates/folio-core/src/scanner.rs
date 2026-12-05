@@ -615,7 +615,7 @@ where
                     for tag_path in &meta.tag_paths {
                         let tag_id = ensure_tag_hierarchy(&tx, tag_path)?;
                         let inserted = tx.execute(
-                            "INSERT OR IGNORE INTO media_tags (media_id, tag_id, source) VALUES (?1, ?2, 'exiftool')",
+                            "INSERT OR IGNORE INTO media_tags (media_id, tag_id, source, updated_at) VALUES (?1, ?2, 'file', datetime('now'))",
                             params![media_id, tag_id],
                         )?;
                         if inserted > 0 {

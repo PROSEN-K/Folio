@@ -62,6 +62,8 @@ pub struct FaceRegion {
     pub suggested_person_name: Option<String>,
     pub status: String,
     pub confidence: f64,
+    pub detection_score: f64,
+    pub cluster_id: Option<i64>,
     pub x: f64,
     pub y: f64,
     pub w: f64,
@@ -71,6 +73,44 @@ pub struct FaceRegion {
     pub media_thumb_url: Option<String>,
     pub media_url: Option<String>,
     pub media_taken_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FaceCluster {
+    pub cluster_id: i64,
+    pub face_count: usize,
+    pub faces: Vec<FaceRegion>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FaceModelStatus {
+    pub ready: bool,
+    pub model_version: String,
+    pub models_dir: String,
+    pub yunet_ready: bool,
+    pub sface_ready: bool,
+    pub yunet_license: String,
+    pub sface_license: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FaceScanProgress {
+    pub phase: String,
+    pub scanned: usize,
+    pub total: usize,
+    pub faces_found: usize,
+    pub seeded_embeddings: usize,
+    pub suggestions_made: usize,
+    pub unknown_clusters: usize,
+    pub photos_per_sec: f64,
+    pub paused: bool,
+    pub running: bool,
+    pub done: bool,
+    pub model_version: String,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -247,7 +287,9 @@ pub struct LibraryStats {
     pub live_photos_count: i64,
     pub motion_photos_count: i64,
     pub pending_thumbs_count: i64,
+    pub pending_face_scan_count: i64,
     pub pending_faces_count: i64,
+    pub unknown_clusters_count: i64,
     pub people_count: i64,
     pub tags_count: i64,
     pub cached_tiles_count: usize,
@@ -269,6 +311,7 @@ pub struct BootstrapResponse {
     pub exiftool_path: Option<String>,
     pub ffmpeg_available: bool,
     pub ffmpeg_path: Option<String>,
+    pub face_models: FaceModelStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -286,6 +329,14 @@ pub struct GpsAssignPayload {
 #[serde(rename_all = "camelCase")]
 pub struct FaceDecisionPayload {
     pub action: String,
+    pub person_id: Option<i64>,
+    pub new_person_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FaceClusterActionPayload {
+    pub cluster_id: i64,
     pub person_id: Option<i64>,
     pub new_person_name: Option<String>,
 }

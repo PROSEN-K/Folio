@@ -8,7 +8,7 @@ import {
   purgeOfflineMedia,
   removeWatchedRoot,
 } from '../api';
-import type { LibraryStats, RescanResult, WatchedRoot } from '../types';
+import type { FaceModelStatus, LibraryStats, RescanResult, WatchedRoot } from '../types';
 
 interface LibrarySchemaModalProps {
   roots: WatchedRoot[];
@@ -28,6 +28,7 @@ interface LibrarySchemaModalProps {
   exiftoolPath: string | null;
   ffmpegAvailable: boolean;
   ffmpegPath: string | null;
+  faceModels: FaceModelStatus | null;
   onRescan: () => Promise<void>;
   onRefresh: () => Promise<void>;
   onClose: () => void;
@@ -43,6 +44,7 @@ export const LibrarySchemaModal: React.FC<LibrarySchemaModalProps> = ({
   exiftoolPath,
   ffmpegAvailable,
   ffmpegPath,
+  faceModels,
   onRescan,
   onRefresh,
   onClose,
@@ -382,6 +384,12 @@ export const LibrarySchemaModal: React.FC<LibrarySchemaModalProps> = ({
                         ? ffmpegPath || 'detected'
                         : 'Not found — macOS uses sips; Windows uses WIC first then bundled LGPL FFmpeg'}
                     </p>
+                    <p>
+                      Face Models (ONNX CPU):{' '}
+                      {faceModels?.ready
+                        ? `${faceModels.modelVersion} (YuNet MIT + SFace Apache-2.0) — ${faceModels.modelsDir}`
+                        : 'Not downloaded yet — download from Faces tab (SHA-256 verified from OpenCV Model Zoo)'}
+                    </p>
                     {stats && (
                       <p>
                         SQLite DB: {(stats.dbSizeKb / 1024).toFixed(1)} MB · Thumbnail Cache:{' '}
@@ -445,8 +453,12 @@ export const LibrarySchemaModal: React.FC<LibrarySchemaModalProps> = ({
                     'Indexes JPG, HEIC, PNG, MP4, and MOV. Pairs iPhone Live Photos by ContentIdentifier/basename, extracts Samsung Motion Photo MP4s read-only into cache, respects EXIF + QuickTime rotation, ISO 6709 GPS, UTC + local timezone offsets, and filename date fallbacks.',
                   ],
                   [
+                    'Offline Face Engine',
+                    'Runs YuNet (MIT) face detection + 5-point Umeyama alignment + SFace (Apache-2.0) 128-dim embeddings via ONNX Runtime (ort) on cached 1024px previews. Stores 512-byte BLOBs in SQLite, seeds from imported XMP-MWG/MS-Photo boxes, remembers rejections, and clusters unknown people.',
+                  ],
+                  [
                     'Metadata, Watchers & Offline',
-                    'Persistent ExifTool (-stay_open -json -G -n -struct) imports tags, ratings, and MWG-RS/MS-Photo faces. notify watches live edits; distinguishes Offline drives from Missing files on online drives.',
+                    'Persistent ExifTool (-stay_open -json -G -n -struct) imports tags, ratings, and MWG-RS/MS-Photo faces with file-vs-folio provenance timestamps. notify watches live edits; distinguishes Offline drives from Missing files on online drives.',
                   ],
                 ].map(([title, desc]) => (
                   <div key={title} className="grid grid-cols-1 gap-1 px-4 py-3 sm:grid-cols-[200px_1fr]">

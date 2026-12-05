@@ -1,9 +1,12 @@
 use crate::exiftool::resolve_exiftool_path;
+use crate::faces::{
+    get_face_model_status, rematch_and_cluster_faces, DEFAULT_MATCH_THRESHOLD, FACE_MODEL_VERSION,
+};
 use crate::models::*;
 use crate::thumbs::{directory_size_kb, resolve_ffmpeg_path};
 use crate::tiles::count_cached_tiles;
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -88,11 +91,17 @@ CREATE TABLE IF NOT EXISTS media (
   lat REAL,
   lon REAL,
   location_name TEXT,
+  gps_source TEXT NOT NULL DEFAULT 'file',
+  gps_updated_at TEXT,
   rating INTEGER NOT NULL DEFAULT 0 CHECK(rating BETWEEN 0 AND 5),
+  rating_source TEXT NOT NULL DEFAULT 'file',
+  rating_updated_at TEXT,
   is_missing INTEGER NOT NULL DEFAULT 0,
   is_offline INTEGER NOT NULL DEFAULT 0,
   thumb_file TEXT NOT NULL DEFAULT '',
   thumb_ready INTEGER NOT NULL DEFAULT 0,
+  faces_scanned_model TEXT,
+  faces_scanned_at TEXT,
   content_identifier TEXT,
   live_video_path TEXT,
   is_live_companion INTEGER NOT NULL DEFAULT 0,
@@ -113,7 +122,8 @@ CREATE TABLE IF NOT EXISTS tags (
 CREATE TABLE IF NOT EXISTS media_tags (
   media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
   tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
-  source TEXT NOT NULL DEFAULT 'user',
+  source TEXT NOT NULL DEFAULT 'folio',
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
   PRIMARY KEY (media_id, tag_id)
 );
 
@@ -132,13 +142,23 @@ CREATE TABLE IF NOT EXISTS face_regions (
   suggested_person_id INTEGER REFERENCES people(id) ON DELETE SET NULL,
   status TEXT NOT NULL CHECK(status IN ('confirmed', 'suggested', 'unassigned', 'rejected')),
   confidence REAL NOT NULL DEFAULT 0,
+  detection_score REAL NOT NULL DEFAULT 1.0,
   x REAL NOT NULL,
   y REAL NOT NULL,
   w REAL NOT NULL,
   h REAL NOT NULL,
-  embedding_json TEXT,
+  embedding_blob BLOB,
+  cluster_id INTEGER,
   source TEXT NOT NULL CHECK(source IN ('xmp_mwg', 'ms_photo', 'local_onnx', 'manual')),
-  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS face_rejections (
+  face_id INTEGER NOT NULL REFERENCES face_regions(id) ON DELETE CASCADE,
+  person_id INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+  rejected_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (face_id, person_id)
 );
 
 CREATE TABLE IF NOT EXISTS rescan_log (
@@ -160,6 +180,7 @@ CREATE INDEX IF NOT EXISTS idx_media_rating ON media(rating);
 CREATE INDEX IF NOT EXISTS idx_media_offline ON media(is_offline);
 CREATE INDEX IF NOT EXISTS idx_media_missing ON media(is_missing);
 CREATE INDEX IF NOT EXISTS idx_media_thumb_ready ON media(thumb_ready);
+CREATE INDEX IF NOT EXISTS idx_media_faces_scanned ON media(faces_scanned_model);
 CREATE INDEX IF NOT EXISTS idx_media_content_id ON media(content_identifier);
 CREATE INDEX IF NOT EXISTS idx_media_live_comp ON media(is_live_companion);
 CREATE INDEX IF NOT EXISTS idx_media_type_fmt ON media(media_type, format);
@@ -168,11 +189,14 @@ CREATE INDEX IF NOT EXISTS idx_media_tags_tag ON media_tags(tag_id, media_id);
 CREATE INDEX IF NOT EXISTS idx_faces_media ON face_regions(media_id);
 CREATE INDEX IF NOT EXISTS idx_faces_person ON face_regions(person_id);
 CREATE INDEX IF NOT EXISTS idx_faces_status ON face_regions(status, confidence DESC);
+CREATE INDEX IF NOT EXISTS idx_faces_cluster ON face_regions(cluster_id) WHERE cluster_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_face_rejections_face ON face_rejections(face_id);
 "#;
 
 pub struct FolioDb {
     pub db_path: PathBuf,
     pub cache_dir: PathBuf,
+    pub models_dir: PathBuf,
     pub thumb_256_dir: PathBuf,
     pub thumb_1024_dir: PathBuf,
     pub preview_2560_dir: PathBuf,
@@ -203,6 +227,7 @@ impl FolioDb {
     ) -> Result<Self, DbError> {
         fs::create_dir_all(&data_dir)?;
         let cache_dir = data_dir.join("cache");
+        let models_dir = data_dir.join("models");
         let thumb_256_dir = cache_dir.join("thumbs_256");
         let thumb_1024_dir = cache_dir.join("thumbs_1024");
         let preview_2560_dir = cache_dir.join("previews_2560");
@@ -212,6 +237,7 @@ impl FolioDb {
 
         for dir in [
             &cache_dir,
+            &models_dir,
             &thumb_256_dir,
             &thumb_1024_dir,
             &preview_2560_dir,
@@ -226,6 +252,7 @@ impl FolioDb {
         let this = Self {
             db_path,
             cache_dir,
+            models_dir,
             thumb_256_dir,
             thumb_1024_dir,
             preview_2560_dir,
@@ -352,8 +379,20 @@ impl FolioDb {
             },
         )?;
 
+        let pending_face_scan_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM media
+             WHERE media_type = 'photo' AND is_live_companion = 0 AND thumb_ready = 1
+               AND COALESCE(faces_scanned_model, '') != ?1",
+            params![FACE_MODEL_VERSION],
+            |r| r.get(0),
+        )?;
         let pending_faces_count: i64 = conn.query_row(
             "SELECT COUNT(*) FROM face_regions WHERE status IN ('suggested', 'unassigned')",
+            [],
+            |r| r.get(0),
+        )?;
+        let unknown_clusters_count: i64 = conn.query_row(
+            "SELECT COUNT(DISTINCT cluster_id) FROM face_regions WHERE status = 'unassigned' AND cluster_id IS NOT NULL",
             [],
             |r| r.get(0),
         )?;
@@ -390,6 +429,7 @@ impl FolioDb {
             + directory_size_kb(&self.preview_2560_dir);
         let exif_path = resolve_exiftool_path(self.exiftool_override.as_deref());
         let ff_path = resolve_ffmpeg_path(self.ffmpeg_override.as_deref());
+        let face_models = get_face_model_status(&self.models_dir);
 
         Ok(BootstrapResponse {
             roots,
@@ -406,7 +446,9 @@ impl FolioDb {
                 live_photos_count,
                 motion_photos_count,
                 pending_thumbs_count,
+                pending_face_scan_count,
                 pending_faces_count,
+                unknown_clusters_count,
                 people_count: people.len() as i64,
                 tags_count,
                 cached_tiles_count: count_cached_tiles(&self.tile_dir),
@@ -420,6 +462,7 @@ impl FolioDb {
             exiftool_path: exif_path.map(|p| p.to_string_lossy().to_string()),
             ffmpeg_available: ff_path.is_some(),
             ffmpeg_path: ff_path.map(|p| p.to_string_lossy().to_string()),
+            face_models,
         })
     }
 
@@ -711,8 +754,12 @@ impl FolioDb {
         let tx = conn.transaction()?;
         let mut updated = 0;
         {
-            let mut stmt =
-                tx.prepare("UPDATE media SET rating = ?1, updated_at = datetime('now') WHERE id = ?2")?;
+            let mut stmt = tx.prepare(
+                "UPDATE media
+                 SET rating = ?1, rating_source = 'folio', rating_updated_at = datetime('now'),
+                     updated_at = datetime('now')
+                 WHERE id = ?2",
+            )?;
             for id in media_ids {
                 updated += stmt.execute(params![rating, id])?;
             }
@@ -791,7 +838,9 @@ impl FolioDb {
         let tx = conn.transaction()?;
         {
             let mut stmt = tx.prepare(
-                "INSERT OR IGNORE INTO media_tags (media_id, tag_id, source) VALUES (?1, ?2, 'user')",
+                "INSERT INTO media_tags (media_id, tag_id, source, updated_at)
+                 VALUES (?1, ?2, 'folio', datetime('now'))
+                 ON CONFLICT(media_id, tag_id) DO UPDATE SET source = 'folio', updated_at = datetime('now')",
             )?;
             for mid in media_ids {
                 stmt.execute(params![mid, tag_id])?;
@@ -851,7 +900,11 @@ impl FolioDb {
         let mut updated = 0;
         {
             let mut stmt = tx.prepare(
-                "UPDATE media SET lat = ?1, lon = ?2, location_name = ?3, updated_at = datetime('now') WHERE id = ?4",
+                "UPDATE media
+                 SET lat = ?1, lon = ?2, location_name = ?3,
+                     gps_source = 'folio', gps_updated_at = datetime('now'),
+                     updated_at = datetime('now')
+                 WHERE id = ?4",
             )?;
             for id in &payload.media_ids {
                 updated += stmt.execute(params![lat, lon, loc, id])?;
@@ -865,20 +918,22 @@ impl FolioDb {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
             "SELECT fr.id, fr.media_id, fr.person_id, p.name, fr.suggested_person_id, sp.name,
-                    fr.status, fr.confidence, fr.x, fr.y, fr.w, fr.h, fr.source,
+                    fr.status, fr.confidence, fr.detection_score, fr.cluster_id,
+                    fr.x, fr.y, fr.w, fr.h, fr.source,
                     m.filename, m.thumb_file, m.taken_at
              FROM face_regions fr
              JOIN media m ON fr.media_id = m.id
              LEFT JOIN people p ON fr.person_id = p.id
              LEFT JOIN people sp ON fr.suggested_person_id = sp.id
-             WHERE fr.status IN ('suggested', 'unassigned')
-               AND (fr.status = 'unassigned' OR fr.confidence >= ?1)
-             ORDER BY fr.confidence DESC, fr.id ASC",
+             WHERE (fr.status = 'suggested' AND fr.confidence >= ?1)
+                OR (fr.status = 'unassigned' AND fr.embedding_blob IS NULL)
+             ORDER BY fr.confidence DESC, fr.id ASC
+             LIMIT 300",
         )?;
         let rows = stmt
             .query_map(params![threshold], |r| {
                 let media_id: i64 = r.get(1)?;
-                let thumb_file: String = r.get(14)?;
+                let thumb_file: String = r.get(16)?;
                 Ok(FaceRegion {
                     id: r.get(0)?,
                     media_id,
@@ -888,22 +943,94 @@ impl FolioDb {
                     suggested_person_name: r.get(5)?,
                     status: r.get(6)?,
                     confidence: r.get(7)?,
-                    x: r.get(8)?,
-                    y: r.get(9)?,
-                    w: r.get(10)?,
-                    h: r.get(11)?,
-                    source: r.get(12)?,
-                    media_filename: r.get(13)?,
-                    media_thumb_url: Some(Self::media_thumb_256_url(&thumb_file)),
+                    detection_score: r.get(8)?,
+                    cluster_id: r.get(9)?,
+                    x: r.get(10)?,
+                    y: r.get(11)?,
+                    w: r.get(12)?,
+                    h: r.get(13)?,
+                    source: r.get(14)?,
+                    media_filename: r.get(15)?,
+                    media_thumb_url: Some(Self::media_thumb_1024_url(&thumb_file)),
                     media_url: Some(Self::media_file_url(media_id)),
-                    media_taken_at: r.get(15)?,
+                    media_taken_at: r.get(17)?,
                 })
             })?
             .collect::<Result<_, _>>()?;
         Ok(rows)
     }
 
-    pub fn submit_face_decision(&self, face_id: i64, payload: &FaceDecisionPayload) -> Result<(), DbError> {
+    pub fn get_unknown_face_clusters(&self) -> Result<Vec<FaceCluster>, DbError> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT fr.id, fr.media_id, fr.person_id, p.name, fr.suggested_person_id, sp.name,
+                    fr.status, fr.confidence, fr.detection_score, fr.cluster_id,
+                    fr.x, fr.y, fr.w, fr.h, fr.source,
+                    m.filename, m.thumb_file, m.taken_at
+             FROM face_regions fr
+             JOIN media m ON fr.media_id = m.id
+             LEFT JOIN people p ON fr.person_id = p.id
+             LEFT JOIN people sp ON fr.suggested_person_id = sp.id
+             WHERE fr.status = 'unassigned' AND fr.cluster_id IS NOT NULL
+             ORDER BY fr.cluster_id ASC, fr.detection_score DESC, fr.id ASC
+             LIMIT 1200",
+        )?;
+        let rows: Vec<FaceRegion> = stmt
+            .query_map([], |r| {
+                let media_id: i64 = r.get(1)?;
+                let thumb_file: String = r.get(16)?;
+                Ok(FaceRegion {
+                    id: r.get(0)?,
+                    media_id,
+                    person_id: r.get(2)?,
+                    person_name: r.get(3)?,
+                    suggested_person_id: r.get(4)?,
+                    suggested_person_name: r.get(5)?,
+                    status: r.get(6)?,
+                    confidence: r.get(7)?,
+                    detection_score: r.get(8)?,
+                    cluster_id: r.get(9)?,
+                    x: r.get(10)?,
+                    y: r.get(11)?,
+                    w: r.get(12)?,
+                    h: r.get(13)?,
+                    source: r.get(14)?,
+                    media_filename: r.get(15)?,
+                    media_thumb_url: Some(Self::media_thumb_1024_url(&thumb_file)),
+                    media_url: Some(Self::media_file_url(media_id)),
+                    media_taken_at: r.get(17)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+
+        let mut by_cluster: BTreeMap<i64, Vec<FaceRegion>> = BTreeMap::new();
+        for f in rows {
+            if let Some(cid) = f.cluster_id {
+                by_cluster.entry(cid).or_default().push(f);
+            }
+        }
+        let mut clusters: Vec<FaceCluster> = by_cluster
+            .into_iter()
+            .map(|(cid, faces)| FaceCluster {
+                cluster_id: cid,
+                face_count: faces.len(),
+                faces,
+            })
+            .collect();
+        clusters.sort_by(|a, b| {
+            b.face_count
+                .cmp(&a.face_count)
+                .then_with(|| a.cluster_id.cmp(&b.cluster_id))
+        });
+        Ok(clusters)
+    }
+
+    pub fn submit_face_decision(
+        &self,
+        face_id: i64,
+        payload: &FaceDecisionPayload,
+        match_threshold: f64,
+    ) -> Result<(), DbError> {
         let conn = self.connect()?;
         match payload.action.as_str() {
             "confirm" => {
@@ -918,13 +1045,18 @@ impl FolioDb {
                         .ok_or_else(|| DbError::Validation("No person selected".into()))?,
                 };
                 conn.execute(
-                    "UPDATE face_regions SET person_id = ?1, status = 'confirmed', confidence = 1.0 WHERE id = ?2",
+                    "UPDATE face_regions
+                     SET person_id = ?1, suggested_person_id = ?1, status = 'confirmed',
+                         confidence = 1.0, cluster_id = NULL, updated_at = datetime('now')
+                     WHERE id = ?2",
                     params![target_pid, face_id],
                 )?;
                 conn.execute(
                     "UPDATE people SET cover_face_id = COALESCE(cover_face_id, ?1) WHERE id = ?2",
                     params![face_id, target_pid],
                 )?;
+                drop(conn);
+                let _ = rematch_and_cluster_faces(self, match_threshold);
             }
             "assign_new" => {
                 let name = payload
@@ -935,19 +1067,119 @@ impl FolioDb {
                     .ok_or_else(|| DbError::Validation("Person name required".into()))?;
                 let pid = ensure_person(&conn, name, Some(face_id))?;
                 conn.execute(
-                    "UPDATE face_regions SET person_id = ?1, suggested_person_id = ?1, status = 'confirmed', confidence = 1.0 WHERE id = ?2",
+                    "UPDATE face_regions
+                     SET person_id = ?1, suggested_person_id = ?1, status = 'confirmed',
+                         confidence = 1.0, cluster_id = NULL, updated_at = datetime('now')
+                     WHERE id = ?2",
                     params![pid, face_id],
                 )?;
+                drop(conn);
+                let _ = rematch_and_cluster_faces(self, match_threshold);
             }
             "reject" => {
+                // Record per-person rejection so this face is NEVER suggested for that person again!
+                let rejected_pid: Option<i64> = payload.person_id.or_else(|| {
+                    conn.query_row(
+                        "SELECT suggested_person_id FROM face_regions WHERE id = ?1",
+                        params![face_id],
+                        |r| r.get::<_, Option<i64>>(0),
+                    )
+                    .ok()
+                    .flatten()
+                });
+                if let Some(pid) = rejected_pid {
+                    conn.execute(
+                        "INSERT OR IGNORE INTO face_rejections (face_id, person_id) VALUES (?1, ?2)",
+                        params![face_id, pid],
+                    )?;
+                    conn.execute(
+                        "UPDATE face_regions
+                         SET status = 'unassigned', suggested_person_id = NULL, confidence = 0.0,
+                             updated_at = datetime('now')
+                         WHERE id = ?1",
+                        params![face_id],
+                    )?;
+                    drop(conn);
+                    let _ = rematch_and_cluster_faces(self, match_threshold);
+                } else {
+                    conn.execute(
+                        "UPDATE face_regions
+                         SET status = 'rejected', suggested_person_id = NULL, cluster_id = NULL,
+                             updated_at = datetime('now')
+                         WHERE id = ?1",
+                        params![face_id],
+                    )?;
+                }
+            }
+            "dismiss" => {
                 conn.execute(
-                    "UPDATE face_regions SET status = 'rejected', suggested_person_id = NULL WHERE id = ?1",
+                    "UPDATE face_regions
+                     SET status = 'rejected', suggested_person_id = NULL, cluster_id = NULL,
+                         updated_at = datetime('now')
+                     WHERE id = ?1",
                     params![face_id],
                 )?;
             }
             _ => return Err(DbError::Validation("Unknown face action".into())),
         }
         Ok(())
+    }
+
+    pub fn name_face_cluster(
+        &self,
+        payload: &FaceClusterActionPayload,
+        match_threshold: f64,
+    ) -> Result<usize, DbError> {
+        let conn = self.connect()?;
+        let first_face_id: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM face_regions WHERE status = 'unassigned' AND cluster_id = ?1 ORDER BY detection_score DESC LIMIT 1",
+                params![payload.cluster_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(cover_fid) = first_face_id else {
+            return Ok(0);
+        };
+
+        let target_pid = if let Some(pid) = payload.person_id {
+            pid
+        } else {
+            let name = payload
+                .new_person_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| DbError::Validation("Person name or existing person required".into()))?;
+            ensure_person(&conn, name, Some(cover_fid))?
+        };
+
+        let updated = conn.execute(
+            "UPDATE face_regions
+             SET person_id = ?1, suggested_person_id = ?1, status = 'confirmed',
+                 confidence = 1.0, cluster_id = NULL, updated_at = datetime('now')
+             WHERE status = 'unassigned' AND cluster_id = ?2",
+            params![target_pid, payload.cluster_id],
+        )?;
+        conn.execute(
+            "UPDATE people SET cover_face_id = COALESCE(cover_face_id, ?1) WHERE id = ?2",
+            params![cover_fid, target_pid],
+        )?;
+        drop(conn);
+        let _ = rematch_and_cluster_faces(self, match_threshold);
+        Ok(updated)
+    }
+
+    pub fn dismiss_face_cluster(&self, cluster_id: i64) -> Result<usize, DbError> {
+        let conn = self.connect()?;
+        let updated = conn.execute(
+            "UPDATE face_regions
+             SET status = 'rejected', suggested_person_id = NULL, cluster_id = NULL,
+                 updated_at = datetime('now')
+             WHERE status = 'unassigned' AND cluster_id = ?1",
+            params![cluster_id],
+        )?;
+        Ok(updated)
     }
 
     pub fn rename_person(&self, id: i64, name: &str) -> Result<(), DbError> {
@@ -967,15 +1199,22 @@ impl FolioDb {
         let mut conn = self.connect()?;
         let tx = conn.transaction()?;
         tx.execute(
-            "UPDATE face_regions SET person_id = ?1 WHERE person_id = ?2",
+            "UPDATE face_regions SET person_id = ?1, updated_at = datetime('now') WHERE person_id = ?2",
             params![target_id, source_id],
         )?;
         tx.execute(
-            "UPDATE face_regions SET suggested_person_id = ?1 WHERE suggested_person_id = ?2",
+            "UPDATE face_regions SET suggested_person_id = ?1, updated_at = datetime('now') WHERE suggested_person_id = ?2",
+            params![target_id, source_id],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO face_rejections (face_id, person_id, rejected_at)
+             SELECT face_id, ?1, rejected_at FROM face_rejections WHERE person_id = ?2",
             params![target_id, source_id],
         )?;
         tx.execute("DELETE FROM people WHERE id = ?1", params![source_id])?;
         tx.commit()?;
+        drop(conn);
+        let _ = rematch_and_cluster_faces(self, DEFAULT_MATCH_THRESHOLD);
         Ok(())
     }
 }
@@ -994,10 +1233,33 @@ fn apply_migrations(conn: &Connection) {
         "ALTER TABLE media ADD COLUMN live_video_path TEXT",
         "ALTER TABLE media ADD COLUMN is_live_companion INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE media ADD COLUMN motion_photo_offset INTEGER",
+        // Step 3 face scanning + Step 5 metadata provenance
+        "ALTER TABLE media ADD COLUMN gps_source TEXT NOT NULL DEFAULT 'file'",
+        "ALTER TABLE media ADD COLUMN gps_updated_at TEXT",
+        "ALTER TABLE media ADD COLUMN rating_source TEXT NOT NULL DEFAULT 'file'",
+        "ALTER TABLE media ADD COLUMN rating_updated_at TEXT",
+        "ALTER TABLE media ADD COLUMN faces_scanned_model TEXT",
+        "ALTER TABLE media ADD COLUMN faces_scanned_at TEXT",
+        "ALTER TABLE media_tags ADD COLUMN updated_at TEXT NOT NULL DEFAULT (datetime('now'))",
+        "ALTER TABLE face_regions ADD COLUMN detection_score REAL NOT NULL DEFAULT 1.0",
+        "ALTER TABLE face_regions ADD COLUMN embedding_blob BLOB",
+        "ALTER TABLE face_regions ADD COLUMN cluster_id INTEGER",
+        "ALTER TABLE face_regions ADD COLUMN updated_at TEXT NOT NULL DEFAULT (datetime('now'))",
     ];
     for stmt in alters {
         let _ = conn.execute(stmt, []);
     }
+    let _ = conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS face_rejections (
+           face_id INTEGER NOT NULL REFERENCES face_regions(id) ON DELETE CASCADE,
+           person_id INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+           rejected_at TEXT NOT NULL DEFAULT (datetime('now')),
+           PRIMARY KEY (face_id, person_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_media_faces_scanned ON media(faces_scanned_model);
+         CREATE INDEX IF NOT EXISTS idx_faces_cluster ON face_regions(cluster_id) WHERE cluster_id IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_face_rejections_face ON face_rejections(face_id);",
+    );
 }
 
 fn map_media_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaItem> {
@@ -1272,11 +1534,12 @@ fn hydrate_tags_and_faces(conn: &Connection, items: &mut [MediaItem]) -> Result<
 
     let face_sql = format!(
         "SELECT fr.id, fr.media_id, fr.person_id, p.name, fr.suggested_person_id, sp.name,
-                fr.status, fr.confidence, fr.x, fr.y, fr.w, fr.h, fr.source
+                fr.status, fr.confidence, fr.detection_score, fr.cluster_id,
+                fr.x, fr.y, fr.w, fr.h, fr.source
          FROM face_regions fr
          LEFT JOIN people p ON fr.person_id = p.id
          LEFT JOIN people sp ON fr.suggested_person_id = sp.id
-         WHERE fr.media_id IN ({})",
+         WHERE fr.media_id IN ({}) AND fr.status != 'rejected'",
         ph
     );
     let mut faces_by_media: HashMap<i64, Vec<FaceRegion>> = HashMap::new();
@@ -1295,11 +1558,13 @@ fn hydrate_tags_and_faces(conn: &Connection, items: &mut [MediaItem]) -> Result<
                     suggested_person_name: r.get(5)?,
                     status: r.get(6)?,
                     confidence: r.get(7)?,
-                    x: r.get(8)?,
-                    y: r.get(9)?,
-                    w: r.get(10)?,
-                    h: r.get(11)?,
-                    source: r.get(12)?,
+                    detection_score: r.get(8)?,
+                    cluster_id: r.get(9)?,
+                    x: r.get(10)?,
+                    y: r.get(11)?,
+                    w: r.get(12)?,
+                    h: r.get(13)?,
+                    source: r.get(14)?,
                     media_filename: None,
                     media_thumb_url: None,
                     media_url: None,

@@ -1,4 +1,8 @@
 use folio_core::db::FolioDb;
+use folio_core::faces::{
+    ensure_models_downloaded, get_face_model_status as core_get_face_model_status,
+    rematch_and_cluster_faces, run_face_pipeline, DEFAULT_MATCH_THRESHOLD, FACE_MODEL_VERSION,
+};
 use folio_core::models::*;
 use folio_core::scanner::{scan_watched_roots, ScanOptions};
 use folio_core::thumbs::{
@@ -18,6 +22,9 @@ struct AppState {
     db: Arc<FolioDb>,
     scanning: Arc<AtomicBool>,
     thumb_worker_running: Arc<AtomicBool>,
+    face_worker_running: Arc<AtomicBool>,
+    face_worker_paused: Arc<AtomicBool>,
+    face_last_progress: Arc<Mutex<Option<FaceScanProgress>>>,
     watcher: Mutex<Option<RootWatcher>>,
 }
 
@@ -91,7 +98,62 @@ fn find_bundled_ffmpeg(app: &AppHandle) -> Option<PathBuf> {
     None
 }
 
-fn spawn_thumbnail_worker(app: &AppHandle, db: Arc<FolioDb>, flag: Arc<AtomicBool>) {
+fn spawn_face_worker(
+    app: &AppHandle,
+    db: Arc<FolioDb>,
+    running_flag: Arc<AtomicBool>,
+    pause_flag: Arc<AtomicBool>,
+    last_progress: Arc<Mutex<Option<FaceScanProgress>>>,
+    threshold: f64,
+) {
+    if running_flag
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    pause_flag.store(false, Ordering::SeqCst);
+    let app_bg = app.clone();
+    std::thread::spawn(move || {
+        let res = run_face_pipeline(&db, Arc::clone(&pause_flag), threshold, |progress| {
+            if let Ok(mut guard) = last_progress.lock() {
+                *guard = Some(progress.clone());
+            }
+            let _ = app_bg.emit("face-progress", progress);
+        });
+        if let Err(err) = res {
+            let err_prog = FaceScanProgress {
+                phase: "error".to_string(),
+                scanned: 0,
+                total: 0,
+                faces_found: 0,
+                seeded_embeddings: 0,
+                suggestions_made: 0,
+                unknown_clusters: 0,
+                photos_per_sec: 0.0,
+                paused: false,
+                running: false,
+                done: false,
+                model_version: FACE_MODEL_VERSION.to_string(),
+                error: Some(err.to_string()),
+            };
+            if let Ok(mut guard) = last_progress.lock() {
+                *guard = Some(err_prog.clone());
+            }
+            let _ = app_bg.emit("face-progress", err_prog);
+        }
+        running_flag.store(false, Ordering::SeqCst);
+    });
+}
+
+fn spawn_thumbnail_worker(
+    app: &AppHandle,
+    db: Arc<FolioDb>,
+    flag: Arc<AtomicBool>,
+    face_running: Arc<AtomicBool>,
+    face_paused: Arc<AtomicBool>,
+    face_last_progress: Arc<Mutex<Option<FaceScanProgress>>>,
+) {
     if flag
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
@@ -104,6 +166,19 @@ fn spawn_thumbnail_worker(app: &AppHandle, db: Arc<FolioDb>, flag: Arc<AtomicBoo
             let _ = app_bg.emit("thumb-progress", progress);
         });
         flag.store(false, Ordering::SeqCst);
+        // Auto-chain offline face detection after thumbnails complete if models are downloaded & not paused
+        if core_get_face_model_status(&db.models_dir).ready
+            && !face_paused.load(Ordering::Relaxed)
+        {
+            spawn_face_worker(
+                &app_bg,
+                db,
+                face_running,
+                face_paused,
+                face_last_progress,
+                DEFAULT_MATCH_THRESHOLD,
+            );
+        }
     });
 }
 
@@ -121,6 +196,9 @@ fn refresh_file_watcher(app: &AppHandle, state: &AppState) {
     let db_arc = Arc::clone(&state.db);
     let scanning_arc = Arc::clone(&state.scanning);
     let thumb_arc = Arc::clone(&state.thumb_worker_running);
+    let face_run_arc = Arc::clone(&state.face_worker_running);
+    let face_pause_arc = Arc::clone(&state.face_worker_paused);
+    let face_prog_arc = Arc::clone(&state.face_last_progress);
     let app_handle = app.clone();
 
     let next_watcher = if paths.is_empty() {
@@ -137,6 +215,9 @@ fn refresh_file_watcher(app: &AppHandle, state: &AppState) {
             let app_bg = app_handle.clone();
             let flag_bg = Arc::clone(&scanning_arc);
             let thumb_flag = Arc::clone(&thumb_arc);
+            let fr = Arc::clone(&face_run_arc);
+            let fp = Arc::clone(&face_pause_arc);
+            let flp = Arc::clone(&face_prog_arc);
             std::thread::spawn(move || {
                 let res = scan_watched_roots(&db_bg, None, &ScanOptions::default(), |progress| {
                     let _ = app_bg.emit("scan-progress", progress);
@@ -144,7 +225,7 @@ fn refresh_file_watcher(app: &AppHandle, state: &AppState) {
                 flag_bg.store(false, Ordering::SeqCst);
                 if let Ok(summary) = res {
                     let _ = app_bg.emit("scan-complete", summary);
-                    spawn_thumbnail_worker(&app_bg, db_bg, thumb_flag);
+                    spawn_thumbnail_worker(&app_bg, db_bg, thumb_flag, fr, fp, flp);
                 }
             });
         })
@@ -528,6 +609,9 @@ fn start_thumbnail_worker(app: AppHandle, state: State<'_, AppState>) -> Result<
         &app,
         Arc::clone(&state.db),
         Arc::clone(&state.thumb_worker_running),
+        Arc::clone(&state.face_worker_running),
+        Arc::clone(&state.face_worker_paused),
+        Arc::clone(&state.face_last_progress),
     );
     Ok(())
 }
@@ -567,6 +651,9 @@ async fn trigger_rescan(
         &app,
         Arc::clone(&state.db),
         Arc::clone(&state.thumb_worker_running),
+        Arc::clone(&state.face_worker_running),
+        Arc::clone(&state.face_worker_paused),
+        Arc::clone(&state.face_last_progress),
     );
     Ok(result)
 }
@@ -653,6 +740,68 @@ fn assign_media_gps(
 }
 
 #[tauri::command]
+fn get_face_model_status(state: State<'_, AppState>) -> Result<FaceModelStatus, String> {
+    Ok(core_get_face_model_status(&state.db.models_dir))
+}
+
+#[tauri::command]
+async fn download_face_models(state: State<'_, AppState>) -> Result<FaceModelStatus, String> {
+    let models_dir = state.db.models_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        ensure_models_downloaded(&models_dir).map_err(|e| e.to_string())?;
+        Ok(core_get_face_model_status(&models_dir))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn get_face_scan_status(state: State<'_, AppState>) -> Result<Option<FaceScanProgress>, String> {
+    Ok(state.face_last_progress.lock().ok().and_then(|g| g.clone()))
+}
+
+#[tauri::command]
+fn start_face_scan(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    threshold: Option<f64>,
+) -> Result<(), String> {
+    spawn_face_worker(
+        &app,
+        Arc::clone(&state.db),
+        Arc::clone(&state.face_worker_running),
+        Arc::clone(&state.face_worker_paused),
+        Arc::clone(&state.face_last_progress),
+        threshold.unwrap_or(DEFAULT_MATCH_THRESHOLD),
+    );
+    Ok(())
+}
+
+#[tauri::command]
+fn pause_face_scan(state: State<'_, AppState>) -> Result<(), String> {
+    state.face_worker_paused.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
+#[tauri::command]
+fn resume_face_scan(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    threshold: Option<f64>,
+) -> Result<(), String> {
+    state.face_worker_paused.store(false, Ordering::SeqCst);
+    spawn_face_worker(
+        &app,
+        Arc::clone(&state.db),
+        Arc::clone(&state.face_worker_running),
+        Arc::clone(&state.face_worker_paused),
+        Arc::clone(&state.face_last_progress),
+        threshold.unwrap_or(DEFAULT_MATCH_THRESHOLD),
+    );
+    Ok(())
+}
+
+#[tauri::command]
 fn get_face_review_queue(
     state: State<'_, AppState>,
     threshold: f64,
@@ -664,14 +813,52 @@ fn get_face_review_queue(
 }
 
 #[tauri::command]
+fn get_unknown_face_clusters(state: State<'_, AppState>) -> Result<Vec<FaceCluster>, String> {
+    state
+        .db
+        .get_unknown_face_clusters()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn submit_face_decision(
     state: State<'_, AppState>,
     face_id: i64,
     payload: FaceDecisionPayload,
+    threshold: Option<f64>,
 ) -> Result<(), String> {
     state
         .db
-        .submit_face_decision(face_id, &payload)
+        .submit_face_decision(face_id, &payload, threshold.unwrap_or(DEFAULT_MATCH_THRESHOLD))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn name_face_cluster(
+    state: State<'_, AppState>,
+    payload: FaceClusterActionPayload,
+    threshold: Option<f64>,
+) -> Result<usize, String> {
+    state
+        .db
+        .name_face_cluster(&payload, threshold.unwrap_or(DEFAULT_MATCH_THRESHOLD))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn dismiss_face_cluster(state: State<'_, AppState>, cluster_id: i64) -> Result<usize, String> {
+    state
+        .db
+        .dismiss_face_cluster(cluster_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn rematch_faces(
+    state: State<'_, AppState>,
+    threshold: Option<f64>,
+) -> Result<(usize, usize), String> {
+    rematch_and_cluster_faces(&state.db, threshold.unwrap_or(DEFAULT_MATCH_THRESHOLD))
         .map_err(|e| e.to_string())
 }
 
@@ -724,10 +911,30 @@ pub fn run() {
             }
 
             let thumb_flag = Arc::new(AtomicBool::new(false));
-            // Resume any pending thumbnails in the background on startup
+            let face_running = Arc::new(AtomicBool::new(false));
+            let face_paused = Arc::new(AtomicBool::new(false));
+            let face_last_progress = Arc::new(Mutex::new(None));
+
+            // Resume pending thumbnails or pending face scans in the background on startup
             if let Ok(boot) = db.bootstrap() {
                 if boot.stats.pending_thumbs_count > 0 {
-                    spawn_thumbnail_worker(app.handle(), Arc::clone(&db), Arc::clone(&thumb_flag));
+                    spawn_thumbnail_worker(
+                        app.handle(),
+                        Arc::clone(&db),
+                        Arc::clone(&thumb_flag),
+                        Arc::clone(&face_running),
+                        Arc::clone(&face_paused),
+                        Arc::clone(&face_last_progress),
+                    );
+                } else if boot.stats.pending_face_scan_count > 0 && boot.face_models.ready {
+                    spawn_face_worker(
+                        app.handle(),
+                        Arc::clone(&db),
+                        Arc::clone(&face_running),
+                        Arc::clone(&face_paused),
+                        Arc::clone(&face_last_progress),
+                        DEFAULT_MATCH_THRESHOLD,
+                    );
                 }
             }
 
@@ -735,6 +942,9 @@ pub fn run() {
                 db,
                 scanning: Arc::new(AtomicBool::new(false)),
                 thumb_worker_running: thumb_flag,
+                face_worker_running: face_running,
+                face_worker_paused: face_paused,
+                face_last_progress,
                 watcher: Mutex::new(None),
             };
             refresh_file_watcher(app.handle(), &state);
@@ -759,8 +969,18 @@ pub fn run() {
             add_tag_to_media,
             remove_tag_from_media,
             assign_media_gps,
+            get_face_model_status,
+            download_face_models,
+            get_face_scan_status,
+            start_face_scan,
+            pause_face_scan,
+            resume_face_scan,
             get_face_review_queue,
+            get_unknown_face_clusters,
             submit_face_decision,
+            name_face_cluster,
+            dismiss_face_cluster,
+            rematch_faces,
             rename_person,
             merge_people,
         ])

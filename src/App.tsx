@@ -1,15 +1,19 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Play } from 'lucide-react';
+import { Pause, Play } from 'lucide-react';
 import {
   addTagToMedia,
   addWatchedRoot,
   assignMediaGps,
   fetchBootstrap,
   fetchMedia,
+  getFaceScanStatus,
   isTauriRuntime,
+  pauseFaceScan,
   pickNativeFolder,
   removeTagFromMedia,
+  resumeFaceScan,
   setMediaRating,
+  subscribeFaceProgress,
   subscribeScanEvents,
   subscribeThumbProgress,
   triggerRescan,
@@ -29,6 +33,7 @@ import { TagManagerModal } from './components/TagManagerModal';
 import { VirtualMediaGrid } from './components/VirtualMediaGrid';
 import type {
   ActiveScreen,
+  FaceScanProgress,
   FolderNode,
   MediaFilter,
   MediaItem,
@@ -114,10 +119,11 @@ export default function App() {
   const [gpsAssignIds, setGpsAssignIds] = useState<number[] | null>(null);
   const [copiedGpsSource, setCopiedGpsSource] = useState<MediaItem | null>(null);
 
-  // Background scan & thumbnail pool progress state
+  // Background scan, thumbnail pool, & offline face worker progress state
   const [rescanning, setRescanning] = useState(false);
   const [scanProgress, setScanProgress] = useState<ScanProgress | null>(null);
   const [thumbProgress, setThumbProgress] = useState<ThumbProgress | null>(null);
+  const [faceProgress, setFaceProgress] = useState<FaceScanProgress | null>(null);
   const [lastRescan, setLastRescan] = useState<RescanResult | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
@@ -301,6 +307,27 @@ export default function App() {
           };
           return { ...prev, items: updated };
         });
+      }
+    }).then((fn) => {
+      cleanup = fn;
+    });
+    return () => {
+      cleanup?.();
+    };
+  }, [loadBootstrap]);
+
+  // Listen to Rust background ONNX face detection & recognition progress
+  useEffect(() => {
+    let cleanup: (() => void) | undefined;
+    getFaceScanStatus().then((st) => {
+      if (st && (st.running || st.paused)) {
+        setFaceProgress(st);
+      }
+    });
+    subscribeFaceProgress((fp) => {
+      setFaceProgress(fp);
+      if (fp.done) {
+        loadBootstrap();
       }
     }).then((fn) => {
       cleanup = fn;
@@ -625,6 +652,69 @@ export default function App() {
         </div>
       )}
 
+      {/* Background Offline Face Scan Progress Bar (Pausable / Resumable) */}
+      {!scanProgress &&
+        (!thumbProgress || thumbProgress.done) &&
+        faceProgress &&
+        (faceProgress.running || faceProgress.paused) && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="shrink-0 border-b border-[#242830] bg-[#14171D] px-5 py-1.5"
+          >
+            <div className="flex items-center justify-between gap-4 text-[11px]">
+              <span className="truncate text-[#A1A7B3]">
+                {faceProgress.phase === 'downloading_models'
+                  ? 'Downloading verified YuNet + SFace ONNX models...'
+                  : faceProgress.phase === 'matching'
+                    ? 'Matching face embeddings & clustering unknowns...'
+                    : faceProgress.paused
+                      ? 'Offline face scan paused'
+                      : 'Detecting & matching faces in background (YuNet + SFace)'}
+              </span>
+              <div className="flex items-center gap-3 shrink-0">
+                <span className="font-mono tabular-nums text-[#E5A93B]">
+                  {faceProgress.total > 0
+                    ? `${faceProgress.scanned.toLocaleString()} / ${faceProgress.total.toLocaleString()} · ${faceProgress.photosPerSec.toFixed(1)}/s`
+                    : faceProgress.phase}
+                </span>
+                {faceProgress.running ? (
+                  <button
+                    type="button"
+                    onClick={() => pauseFaceScan()}
+                    className="flex items-center gap-1 rounded border border-[#2A2F3A] bg-[#1A1D23] px-2 py-0.5 text-[11px] text-[#E5E7EB] hover:bg-[#252932]"
+                  >
+                    <Pause className="h-3 w-3" />
+                    Pause
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => resumeFaceScan()}
+                    className="flex items-center gap-1 rounded bg-[#E5A93B] px-2 py-0.5 text-[11px] font-semibold text-[#111214] hover:bg-[#F0B84C]"
+                  >
+                    <Play className="h-3 w-3 fill-[#111214]" />
+                    Resume
+                  </button>
+                )}
+              </div>
+            </div>
+            {faceProgress.total > 0 && (
+              <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-[#242830]">
+                <div
+                  className="h-full bg-[#E5A93B]/80 transition-[width] duration-150"
+                  style={{
+                    width: `${Math.min(
+                      100,
+                      Math.round((faceProgress.scanned / faceProgress.total) * 100)
+                    )}%`,
+                  }}
+                />
+              </div>
+            )}
+          </div>
+        )}
+
       {/* Main Workspace */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {screen === 'library' && (
@@ -738,6 +828,9 @@ export default function App() {
           {screen === 'faces' && (
             <FaceReviewView
               people={bootstrap?.people ?? []}
+              faceModels={bootstrap?.faceModels ?? null}
+              faceProgress={faceProgress}
+              pendingFaceScanCount={bootstrap?.stats.pendingFaceScanCount ?? 0}
               onUpdated={refreshAll}
             />
           )}
@@ -830,6 +923,7 @@ export default function App() {
           exiftoolPath={bootstrap?.exiftoolPath ?? null}
           ffmpegAvailable={bootstrap?.ffmpegAvailable ?? false}
           ffmpegPath={bootstrap?.ffmpegPath ?? null}
+          faceModels={bootstrap?.faceModels ?? null}
           onRescan={() => handleRescan()}
           onRefresh={refreshAll}
           onClose={() => setShowLibraryModal(false)}

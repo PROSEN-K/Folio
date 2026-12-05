@@ -5,6 +5,7 @@ coverage/
 .DS_Store
 *.log
 !BENCHMARK_5000.log
+!BENCHMARK_FACES.log
 .env*
 !.env.example
 .playwright-cli/
@@ -14,3 +15,6 @@ src-tauri/binaries/exiftool-*
 src-tauri/binaries/exiftool_files/
 src-tauri/resources/exiftool*
 src-tauri/resources/ffmpeg/
+src-tauri/resources/models/
+*.onnx
+

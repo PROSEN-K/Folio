@@ -50,6 +50,8 @@ export interface FaceRegion {
   suggested_person_name: string | null;
   status: 'confirmed' | 'suggested' | 'unassigned' | 'rejected';
   confidence: number;
+  detection_score: number;
+  cluster_id: number | null;
   x: number;
   y: number;
   w: number;
@@ -59,6 +61,38 @@ export interface FaceRegion {
   media_thumb_url?: string;
   media_url?: string;
   media_taken_at?: string | null;
+}
+
+export interface FaceCluster {
+  clusterId: number;
+  faceCount: number;
+  faces: FaceRegion[];
+}
+
+export interface FaceModelStatus {
+  ready: boolean;
+  modelVersion: string;
+  modelsDir: string;
+  yunetReady: boolean;
+  sfaceReady: boolean;
+  yunetLicense: string;
+  sfaceLicense: string;
+}
+
+export interface FaceScanProgress {
+  phase: string;
+  scanned: number;
+  total: number;
+  facesFound: number;
+  seededEmbeddings: number;
+  suggestionsMade: number;
+  unknownClusters: number;
+  photosPerSec: number;
+  paused: boolean;
+  running: boolean;
+  done: boolean;
+  modelVersion: string;
+  error: string | null;
 }
 
 export interface MediaItem {
@@ -189,7 +223,9 @@ export interface LibraryStats {
   livePhotosCount: number;
   motionPhotosCount: number;
   pendingThumbsCount: number;
+  pendingFaceScanCount: number;
   pendingFacesCount: number;
+  unknownClustersCount: number;
   peopleCount: number;
   tagsCount: number;
   cachedTilesCount: number;

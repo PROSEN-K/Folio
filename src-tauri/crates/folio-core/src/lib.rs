@@ -1,5 +1,6 @@
 pub mod db;
 pub mod exiftool;
+pub mod faces;
 pub mod hash;
 pub mod models;
 pub mod scanner;
