@@ -71,8 +71,8 @@ export function resolveFolioUrl(url: string): string {
 export function getTileUrlTemplate(): string {
   if (isTauriRuntime()) {
     return isWindowsWebView()
-      ? 'http://folio.localhost/tile/{z}/{x}/{y}.svg'
-      : 'folio://localhost/tile/{z}/{x}/{y}.svg';
+      ? 'http://folio.localhost/tile/{z}/{x}/{y}.png'
+      : 'folio://localhost/tile/{z}/{x}/{y}.png';
   }
   return (
     'data:image/svg+xml,' +

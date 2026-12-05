@@ -9,7 +9,7 @@ use folio_core::thumbs::{
     ensure_full_preview_2560, ensure_h264_preview, ensure_motion_photo_mp4, resolve_ffmpeg_path,
     run_thumbnail_pool,
 };
-use folio_core::tiles::get_or_generate_offline_tile;
+use folio_core::tiles::get_tile;
 use folio_core::watcher::RootWatcher;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -519,12 +519,12 @@ fn handle_folio_protocol(
                 let x: u32 = parts[1].parse().unwrap_or(0);
                 let y_str = parts[2].trim_end_matches(".png").trim_end_matches(".svg");
                 let y: u32 = y_str.parse().unwrap_or(0);
-                let svg_bytes = get_or_generate_offline_tile(&db.tile_dir, z, x, y);
+                let tile = get_tile(&db.tile_dir, z, x, y);
                 return tauri::http::Response::builder()
                     .status(200)
-                    .header("Content-Type", "image/svg+xml")
+                    .header("Content-Type", tile.content_type)
                     .header("Cache-Control", "public, max-age=86400")
-                    .body(svg_bytes)
+                    .body(tile.bytes)
                     .unwrap();
             }
             tauri::http::Response::builder().status(400).body(Vec::new()).unwrap()
@@ -887,11 +887,17 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
-        .register_uri_scheme_protocol("folio", move |_ctx, request| {
+        .register_asynchronous_uri_scheme_protocol("folio", move |_ctx, request, responder| {
             let db_opt = db_for_proto.lock().ok().and_then(|g| g.clone());
-            match db_opt {
-                Some(db) => handle_folio_protocol(&db, request),
-                None => tauri::http::Response::builder().status(503).body(Vec::new()).unwrap(),
+            let Some(db) = db_opt else {
+                responder.respond(tauri::http::Response::builder().status(503).body(Vec::new()).unwrap());
+                return;
+            };
+            // Map tiles may need a network round-trip: never block the UI/protocol thread on them.
+            if request.uri().to_string().contains("/tile/") {
+                std::thread::spawn(move || responder.respond(handle_folio_protocol(&db, request)));
+            } else {
+                responder.respond(handle_folio_protocol(&db, request));
             }
         })
         .setup(move |app| {

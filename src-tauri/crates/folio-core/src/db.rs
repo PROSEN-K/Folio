@@ -4,7 +4,7 @@ use crate::faces::{
 };
 use crate::models::*;
 use crate::thumbs::{directory_size_kb, resolve_ffmpeg_path};
-use crate::tiles::count_cached_tiles;
+use crate::tiles::count_cached_osm_tiles;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -451,7 +451,7 @@ impl FolioDb {
                 unknown_clusters_count,
                 people_count: people.len() as i64,
                 tags_count,
-                cached_tiles_count: count_cached_tiles(&self.tile_dir),
+                cached_tiles_count: count_cached_osm_tiles(&self.tile_dir),
                 thumb_cache_kb,
                 db_size_kb,
             },

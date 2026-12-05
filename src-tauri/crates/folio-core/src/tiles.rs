@@ -133,3 +133,254 @@ pub fn count_cached_tiles(tile_dir: &Path) -> usize {
         .filter(|e| e.file_type().is_file())
         .count()
 }
+
+// ---------------------------------------------------------------------------------------------
+// Real OpenStreetMap raster tiles, fetched on demand and cached on disk.
+//
+// Follows the OSM tile usage policy: on-demand only (no bulk pre-fetching), a descriptive
+// User-Agent, at most 2 simultaneous connections, cached copies re-used, back-off when offline,
+// visible attribution in the UI. If the network is unavailable the placeholder SVG tile is served,
+// so the map keeps working offline with whatever has been cached.
+// ---------------------------------------------------------------------------------------------
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub const OSM_MAX_ZOOM: u32 = 18;
+const OSM_TILE_USER_AGENT: &str = concat!(
+    "Folio/",
+    env!("CARGO_PKG_VERSION"),
+    " (desktop photo library; https://github.com/PROSEN-K/Folio)"
+);
+const OSM_REFRESH_AFTER: Duration = Duration::from_secs(14 * 24 * 3600);
+const OSM_MAX_PARALLEL: usize = 2;
+const OSM_BACKOFF_MS: u64 = 60_000;
+const OSM_MAX_TILE_BYTES: u64 = 2 * 1024 * 1024;
+
+static OSM_BACKOFF_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+static OSM_GATE: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+pub struct TileResponse {
+    pub bytes: Vec<u8>,
+    pub content_type: &'static str,
+}
+
+/// Only tiles that exist in the standard slippy-map scheme are ever requested or cached.
+pub fn is_valid_tile_coord(z: u32, x: u32, y: u32) -> bool {
+    z <= OSM_MAX_ZOOM && (x as u64) < (1u64 << z) && (y as u64) < (1u64 << z)
+}
+
+pub fn osm_cache_path(tile_dir: &Path, z: u32, x: u32, y: u32) -> PathBuf {
+    tile_dir
+        .join("osm")
+        .join(z.to_string())
+        .join(x.to_string())
+        .join(format!("{}.png", y))
+}
+
+fn is_png(b: &[u8]) -> bool {
+    b.len() > 8 && b[..8] == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Network tiles are on unless `FOLIO_OFFLINE_TILES=1`.
+pub fn network_tiles_enabled() -> bool {
+    std::env::var("FOLIO_OFFLINE_TILES")
+        .map(|v| v.trim() != "1")
+        .unwrap_or(true)
+}
+
+/// Fetch one tile from tile.openstreetmap.org (max 2 in flight, 60 s back-off after a failure).
+pub fn fetch_osm_tile_http(z: u32, x: u32, y: u32) -> Result<Vec<u8>, String> {
+    if now_ms() < OSM_BACKOFF_UNTIL_MS.load(Ordering::Relaxed) {
+        return Err("tile server back-off active".into());
+    }
+    {
+        let (lock, cv) = &OSM_GATE;
+        let mut active = lock.lock().map_err(|_| "tile gate poisoned".to_string())?;
+        while *active >= OSM_MAX_PARALLEL {
+            active = cv.wait(active).map_err(|_| "tile gate poisoned".to_string())?;
+        }
+        *active += 1;
+    }
+    let url = format!("https://tile.openstreetmap.org/{}/{}/{}.png", z, x, y);
+    let result = (|| -> Result<Vec<u8>, String> {
+        use std::io::Read;
+        let resp = ureq::get(&url)
+            .header("User-Agent", OSM_TILE_USER_AGENT)
+            .config()
+            .timeout_global(Some(Duration::from_secs(8)))
+            .build()
+            .call()
+            .map_err(|e| e.to_string())?;
+        let mut buf = Vec::new();
+        resp.into_body()
+            .into_reader()
+            .take(OSM_MAX_TILE_BYTES)
+            .read_to_end(&mut buf)
+            .map_err(|e| e.to_string())?;
+        Ok(buf)
+    })();
+    {
+        let (lock, cv) = &OSM_GATE;
+        if let Ok(mut active) = lock.lock() {
+            *active = active.saturating_sub(1);
+        }
+        cv.notify_one();
+    }
+    if result.is_err() {
+        OSM_BACKOFF_UNTIL_MS.store(now_ms() + OSM_BACKOFF_MS, Ordering::Relaxed);
+    }
+    result
+}
+
+/// Cache-first tile lookup. `fetch` is injected so the logic is testable without a network.
+/// Order: fresh cached PNG -> network fetch (validated as PNG, written atomically) ->
+/// stale cached PNG -> generated offline placeholder.
+pub fn get_tile_with<F>(tile_dir: &Path, z: u32, x: u32, y: u32, fetch: Option<F>) -> TileResponse
+where
+    F: Fn(u32, u32, u32) -> Result<Vec<u8>, String>,
+{
+    let placeholder = |dir: &Path| TileResponse {
+        bytes: get_or_generate_offline_tile(dir, z, x, y),
+        content_type: "image/svg+xml",
+    };
+    if !is_valid_tile_coord(z, x, y) {
+        return placeholder(tile_dir);
+    }
+    let path = osm_cache_path(tile_dir, z, x, y);
+    let mut stale: Option<Vec<u8>> = None;
+    if let Ok(bytes) = fs::read(&path) {
+        if is_png(&bytes) {
+            let fresh = fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .map(|age| age < OSM_REFRESH_AFTER)
+                .unwrap_or(false);
+            if fresh || fetch.is_none() {
+                return TileResponse { bytes, content_type: "image/png" };
+            }
+            stale = Some(bytes);
+        }
+    }
+    if let Some(f) = fetch {
+        if let Ok(bytes) = f(z, x, y) {
+            if is_png(&bytes) {
+                if let Some(parent) = path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+                if fs::write(&tmp, &bytes).is_ok() && fs::rename(&tmp, &path).is_err() {
+                    let _ = fs::remove_file(&tmp);
+                }
+                return TileResponse { bytes, content_type: "image/png" };
+            }
+        }
+    }
+    if let Some(bytes) = stale {
+        return TileResponse { bytes, content_type: "image/png" };
+    }
+    placeholder(tile_dir)
+}
+
+/// Production entry point used by the `folio://` tile protocol.
+pub fn get_tile(tile_dir: &Path, z: u32, x: u32, y: u32) -> TileResponse {
+    if network_tiles_enabled() {
+        get_tile_with(tile_dir, z, x, y, Some(fetch_osm_tile_http))
+    } else {
+        get_tile_with(tile_dir, z, x, y, None::<fn(u32, u32, u32) -> Result<Vec<u8>, String>>)
+    }
+}
+
+/// Number of real OpenStreetMap tiles cached on disk (placeholders are not counted).
+pub fn count_cached_osm_tiles(tile_dir: &Path) -> usize {
+    walkdir::WalkDir::new(tile_dir.join("osm"))
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_type().is_file()
+                && e.path().extension().map(|x| x == "png").unwrap_or(false)
+        })
+        .count()
+}
+
+#[cfg(test)]
+mod osm_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn png() -> Vec<u8> {
+        let mut v = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        v.extend_from_slice(&[0u8; 32]);
+        v
+    }
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("folio_tiles_{}_{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn coordinate_validation_blocks_out_of_range_tiles() {
+        assert!(is_valid_tile_coord(0, 0, 0));
+        assert!(is_valid_tile_coord(18, (1 << 18) - 1, 5));
+        assert!(!is_valid_tile_coord(19, 0, 0));
+        assert!(!is_valid_tile_coord(2, 4, 0));
+        assert!(!is_valid_tile_coord(2, 0, 4));
+    }
+
+    #[test]
+    fn fetched_tile_is_cached_and_second_request_uses_no_network() {
+        let dir = tmp("cache");
+        let calls = Cell::new(0);
+        let fetch = |_z: u32, _x: u32, _y: u32| {
+            calls.set(calls.get() + 1);
+            Ok(png())
+        };
+        let r1 = get_tile_with(&dir, 5, 10, 12, Some(&fetch));
+        assert_eq!(r1.content_type, "image/png");
+        assert_eq!(calls.get(), 1);
+        assert!(osm_cache_path(&dir, 5, 10, 12).is_file());
+        let r2 = get_tile_with(&dir, 5, 10, 12, Some(&fetch));
+        assert_eq!(r2.content_type, "image/png");
+        assert_eq!(calls.get(), 1, "fresh cached tile must not hit the network");
+        assert_eq!(count_cached_osm_tiles(&dir), 1);
+    }
+
+    #[test]
+    fn offline_or_bad_response_falls_back_to_placeholder_and_caches_nothing() {
+        let dir = tmp("offline");
+        let failing = |_z: u32, _x: u32, _y: u32| Err::<Vec<u8>, String>("offline".into());
+        assert_eq!(get_tile_with(&dir, 4, 3, 3, Some(&failing)).content_type, "image/svg+xml");
+        let html = |_z: u32, _x: u32, _y: u32| {
+            Ok::<Vec<u8>, String>(b"<html>blocked</html> padding".to_vec())
+        };
+        assert_eq!(get_tile_with(&dir, 4, 3, 3, Some(&html)).content_type, "image/svg+xml");
+        assert_eq!(count_cached_osm_tiles(&dir), 0);
+        let no_net = None::<fn(u32, u32, u32) -> Result<Vec<u8>, String>>;
+        assert_eq!(get_tile_with(&dir, 4, 3, 3, no_net).content_type, "image/svg+xml");
+    }
+
+    #[test]
+    fn invalid_coordinates_never_reach_the_network() {
+        let dir = tmp("invalid");
+        let calls = Cell::new(0);
+        let fetch = |_z: u32, _x: u32, _y: u32| {
+            calls.set(calls.get() + 1);
+            Ok(png())
+        };
+        let r = get_tile_with(&dir, 30, 1, 1, Some(&fetch));
+        assert_eq!(r.content_type, "image/svg+xml");
+        assert_eq!(calls.get(), 0);
+    }
+}

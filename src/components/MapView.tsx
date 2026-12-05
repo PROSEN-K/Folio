@@ -83,7 +83,7 @@ export const MapView: React.FC<MapViewProps> = ({
 
     L.tileLayer(getTileUrlTemplate(), {
       maxZoom: 18,
-      attribution: 'Local offline tile cache',
+      attribution: '© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">OpenStreetMap</a> contributors · cached locally',
     }).addTo(map);
 
     const group = L.layerGroup().addTo(map);
