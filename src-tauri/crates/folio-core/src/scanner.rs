@@ -71,6 +71,11 @@ fn mtime_to_iso(mtime_ms: i64) -> String {
         .unwrap_or_else(|| "1970-01-01T00:00:00".to_string())
 }
 
+/// ExifTool reports `SourceFile` with forward slashes even on Windows; normalise both sides of the lookup.
+fn norm_source_key(s: &str) -> String {
+    s.replace('\\', "/")
+}
+
 fn should_probe_motion_photo(file: &DiscoveredFile, meta: &ImportedMetadata) -> bool {
     if file.media_type != "photo" || !matches!(file.format, "JPG" | "HEIC") {
         return false;
@@ -403,7 +408,7 @@ where
                 if let Some(ref mut worker) = exif_worker {
                     if let Ok(records) = worker.read_batch(&batch_paths) {
                         for rec in records {
-                            meta_by_source.insert(rec.source_file.clone(), rec);
+                            meta_by_source.insert(norm_source_key(&rec.source_file), rec);
                         }
                     }
                 }
@@ -412,7 +417,7 @@ where
                 let motion_offsets: Vec<Option<u64>> = chunk
                     .par_iter()
                     .map(|(file, _)| {
-                        let meta_ref = meta_by_source.get(&file.abs_str);
+                        let meta_ref = meta_by_source.get(&norm_source_key(&file.abs_str));
                         let should = meta_ref
                             .map(|m| should_probe_motion_photo(file, m))
                             .unwrap_or_else(|| {
@@ -444,7 +449,7 @@ where
                             return (cached_name, 1);
                         }
                         if opts.generate_thumbnails_inline {
-                            let m = meta_by_source.get(&file.abs_str);
+                            let m = meta_by_source.get(&norm_source_key(&file.abs_str));
                             let orient = m.map(|x| x.orientation).unwrap_or(1);
                             let dur = m.and_then(|x| x.duration_sec);
                             let hdr = m.map(|x| x.is_hdr).unwrap_or(false);
@@ -474,7 +479,7 @@ where
                     .zip(thumb_states.into_iter())
                     .zip(motion_offsets.into_iter())
                 {
-                    let meta = meta_by_source.remove(&file.abs_str).unwrap_or_default();
+                    let meta = meta_by_source.remove(&norm_source_key(&file.abs_str)).unwrap_or_default();
                     let folder_id = ensure_folder_hierarchy(&tx, root_id, &root_label, &file.rel_dir)?;
 
                     // Date fallback chain: EXIF/QuickTime -> filename pattern -> file mtime
