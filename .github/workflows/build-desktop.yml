@@ -87,9 +87,11 @@ jobs:
           New-Item -ItemType Directory -Force -Path src-tauri\binaries, src-tauri\resources\ffmpeg | Out-Null
 
           # 1. Official Phil Harvey ExifTool Windows 64-bit release (Artistic / GPL-1.0-or-later)
-          $etVer = (Invoke-RestMethod -Uri "https://exiftool.org/ver.txt").Trim()
+          $etVer = (Invoke-WebRequest -Uri "https://exiftool.org/ver.txt" -UseBasicParsing).Content.ToString().Trim()
+          if ($etVer -notmatch '^\d+\.\d+$') { throw "Unexpected ExifTool version string: '$etVer'" }
           $etZip = "$env:TEMP\exiftool-$etVer-win64.zip"
-          curl.exe -fSL "https://sourceforge.net/projects/exiftool/files/exiftool-${etVer}_64.zip/download" -o $etZip
+          curl.exe -fSL --retry 3 "https://exiftool.org/exiftool-${etVer}_64.zip" -o $etZip
+          if ($LASTEXITCODE -ne 0) { throw "ExifTool download failed" }
           Expand-Archive -Path $etZip -DestinationPath "$env:TEMP\exiftool-extract" -Force
           $etRoot = Get-ChildItem -Path "$env:TEMP\exiftool-extract" -Directory | Select-Object -First 1
           Copy-Item "$($etRoot.FullName)\exiftool(-k).exe" "src-tauri\binaries\exiftool-${{ matrix.rust_target }}.exe" -Force
